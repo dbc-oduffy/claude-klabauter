@@ -9,6 +9,8 @@ import pytest
 from coordinator_core.install import host_install_mistral as him
 from coordinator_core.install.host_install_agy import HostInstallRefused
 
+_HOST_ENV, _PORT_ENV = (f"{'project_rag'.upper()}_HTTP_{part}" for part in ("HOST", "PORT"))
+
 
 @pytest.fixture(autouse=True)
 def _mutation_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -84,14 +86,14 @@ def test_foreign_example_retrieval_repo_different_url_is_drift_and_never_overwri
 
 
 def test_existing_managed_block_with_a_stale_url_is_rewritten_in_place(tmp_path: Path) -> None:
-    him.apply(tmp_path, _env(tmp_path, EXAMPLE_RETRIEVAL_REPO_HTTP_PORT="8768"))
+    him.apply(tmp_path, _env(tmp_path, **{_PORT_ENV: "8768"}))
     first = _file(tmp_path).read_bytes()
-    r = him.apply(tmp_path, _env(tmp_path, EXAMPLE_RETRIEVAL_REPO_HTTP_PORT="8769"))
+    r = him.apply(tmp_path, _env(tmp_path, **{_PORT_ENV: "8769"}))
     assert r.mcp == him.MCP_WRITTEN
     got = _file(tmp_path).read_bytes()
     assert b"8769" in got and b"8768" not in got
     doc = tomllib.loads(got.decode())
-    assert [e for e in doc["mcp_servers"] if e["name"] == "project-rag"][0]["url"] == him.expected_url({"EXAMPLE_RETRIEVAL_REPO_HTTP_PORT": "8769"})
+    assert [e for e in doc["mcp_servers"] if e["name"] == "project-rag"][0]["url"] == him.expected_url({_PORT_ENV: "8769"})
 
 
 def test_managed_block_coexisting_with_a_foreign_entry_is_reported_and_left(tmp_path: Path) -> None:
@@ -132,7 +134,7 @@ def test_vibe_home_override_wins(tmp_path: Path) -> None:
 
 
 def test_url_env_override(tmp_path: Path) -> None:
-    r = him.apply(tmp_path, _env(tmp_path, EXAMPLE_RETRIEVAL_REPO_HTTP_HOST="10.0.0.5", EXAMPLE_RETRIEVAL_REPO_HTTP_PORT="9001"))
+    r = him.apply(tmp_path, _env(tmp_path, **{_HOST_ENV: "10.0.0.5", _PORT_ENV: "9001"}))
     assert r.mcp == him.MCP_WRITTEN
     doc = tomllib.loads(_file(tmp_path).read_text())
     assert [e for e in doc["mcp_servers"] if e["name"] == "project-rag"][0]["url"] == "http://10.0.0.5:9001/mcp"

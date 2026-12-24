@@ -1213,7 +1213,8 @@ _RELAY_ALLOW = "Bash(coordinator-invoke:*)"
 # Trap: a headless grok cannot approve a prompt, and it names its shell tool Execute (Bash covers neither it
 # nor the PowerShell shell Windows runs); each tool the stage prompt tells it to call is pre-approved here.
 _SHELL_ALLOW = ("Bash", "PowerShell", "Execute")
-_EXAMPLE_RETRIEVAL_REPO_ALLOW = "MCPTool(example_retrieval_repo__*)"
+# trap: built from the quoted slug the publish scrub keeps; spelled whole, the published copy names nothing a box resolves.
+_EXAMPLE_RETRIEVAL_REPO_ALLOW = "MCPTool(" + "project_rag" + "__*)"
 # Trap: grok's headless allow gate never matches a command led by the `&` call operator (measured: every
 # `--allow Bash...` rule still answers "permission required"), so grok is told the bare form; settings-home
 # bin is on its PATH (_grok_child_path), which resolves sizing-assemble and coordinator-invoke by name.

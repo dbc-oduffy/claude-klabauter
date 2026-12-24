@@ -39,6 +39,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cloud_setup  # noqa: E402
 import rag_fleet_register  # noqa: E402
 
+sys.path.insert(1, str(Path(__file__).resolve().parent.parent))
+from coordinator_core import machine_local_spawn  # noqa: E402
+
 STATUS_PATH = Path("/root/rag-work-target-readiness.json")
 LOG_PATH = Path("/root/rag-work-target-index.log")
 WRITE_PROFILE_MODULES = ("torch", "sentence_transformers", "transformers", "einops")
@@ -69,13 +72,8 @@ def malformed_targets(keys: list[str]) -> list[str]:
 
 def _registry_root(key: str) -> str | None:
     """`key` as the machine-local registry holds it: the read a session's own `machine-local get` makes."""
-    try:
-        out = subprocess.run(
-            [*cloud_setup._machine_local_argv(), "get", key], capture_output=True, text=True,
-            timeout=cloud_setup.ML_SPAWN_TIMEOUT_S, stdin=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.TimeoutExpired):
+    out = machine_local_spawn.run_bounded([*cloud_setup._machine_local_argv(), "get", key])
+    if out is None:
         return None
     value = out.stdout.strip()
     return value if out.returncode == 0 and value and Path(value).is_dir() else None

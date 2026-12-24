@@ -228,7 +228,8 @@ FLEET_REPOS = (
     "example-cockpit-repo",
     "example-market-data-repo",
     "coordinator-content-repo",
-    "example-retrieval-repo-ue-addon",
+    # trap: built from the quoted slug the publish scrub keeps; spelled whole, the published copy names nothing a box resolves.
+    "project-rag" + "-ue-addon",
 )
 
 #: Keys every ``census[]`` entry declares. Presence-and-non-blank, never a value

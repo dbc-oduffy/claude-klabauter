@@ -216,7 +216,7 @@ def test_posix_general_grok_stage_keeps_shell_allows_not_the_invoke_rule(
     _run(tmp_path, "coordinator:executor")
     argv = seen[0]
     rules = [argv[i + 1] for i, flag in enumerate(argv) if flag == "--allow"]
-    assert rules == ["Bash", "PowerShell", "Execute", "MCPTool(example_retrieval_repo__*)"]
+    assert rules == ["Bash", "PowerShell", "Execute", "MCPTool(" + "project_rag" + "__*)"]
 
 
 def test_grok_preamble_says_never_run_cd_or_pushd(tmp_path: Path, stub) -> None:
@@ -303,14 +303,14 @@ def test_headless_grok_stage_may_call_example_retrieval_repo_tools(tmp_path: Pat
     seen, box = stub
     box.update(STUB_ENVELOPE=json.dumps({"text": '{"a": 1}', "stopReason": "end_turn"}))
     assert _run(tmp_path, agent_type) == {"a": 1}
-    assert "MCPTool(example_retrieval_repo__*)" in _allows(seen[0])
+    assert "MCPTool(" + "project_rag" + "__*)" in _allows(seen[0])
 
 
 def test_headless_grok_code_stage_pre_approves_the_shell_tool_it_is_told_to_call(tmp_path: Path, stub) -> None:
     seen, box = stub
     box.update(STUB_ENVELOPE=json.dumps({"text": '{"a": 1}', "stopReason": "end_turn"}))
     assert _run(tmp_path, "coordinator:executor") == {"a": 1}
-    assert {"Execute", "MCPTool(example_retrieval_repo__*)"} <= set(_allows(seen[0]))
+    assert {"Execute", "MCPTool(" + "project_rag" + "__*)"} <= set(_allows(seen[0]))
     assert "--always-approve" not in seen[0]
     prompt = (tmp_path / "art" / "prompt.txt").read_text(encoding="utf-8")
     assert "Execute for commands" in prompt
@@ -344,7 +344,7 @@ def test_invoke_only_children_get_no_example_retrieval_repo_allow(tmp_path: Path
     box.update(STUB_ENVELOPE=json.dumps({"text": '{"a": 1}', "stopReason": "end_turn"}))
     assert _run(tmp_path, agent_type) == {"a": 1}
     assert _allows(seen[0]) == [_invoke_allow()]
-    assert "MCPTool(example_retrieval_repo__*)" not in _allows(seen[0])
+    assert "MCPTool(" + "project_rag" + "__*)" not in _allows(seen[0])
 
 
 def test_cancelled_stop_reason_fails_with_named_error_carrying_stderr(tmp_path: Path, stub) -> None:

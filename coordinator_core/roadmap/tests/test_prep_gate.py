@@ -1425,14 +1425,14 @@ def test_matched_sibling_normalises_paths_and_matches_names_exactly(value, expec
 
 
 def test_a_dotdot_sibling_read_is_cleared_by_its_ungated_entry(tmp_path):
-    path = "../example-retrieval-repo-ue-addon/x.py"
+    path = f"../{_SIBLING}/x.py"
     spine = _reads_spine("", owner="..").replace("../coordinator_core/x.py", path[3:]).replace(
         f"reads: [{path[3:]}]", f"reads: [{path}]"
     )
     entries = (
         "  external_reads_ungated:\n"
         f"    - path: {path}\n"
-        "      owner_repo: example-retrieval-repo-ue-addon\n"
+        f"      owner_repo: {_SIBLING}\n"
         "      reason: read-only, examined\n"
     )
     spine = spine.replace("  queue_scope", entries + "  queue_scope", 1)
@@ -1481,8 +1481,9 @@ def test_a_done_disposition_reads_as_coded(tmp_path):
 
 
 def test_the_ue_addon_is_a_fleet_name_distinct_from_example_retrieval_repo():
-    assert "example-retrieval-repo-ue-addon" in pg.FLEET_REPOS
-    assert pg._matched_sibling("example-retrieval-repo-ue-addon/x.py", pg.FLEET_REPOS) == "example-retrieval-repo-ue-addon"
+    addon = "project-rag" + "-ue-addon"
+    assert addon in pg.FLEET_REPOS
+    assert pg._matched_sibling(f"{addon}/x.py", pg.FLEET_REPOS) == addon
 
 
 @pytest.mark.parametrize(

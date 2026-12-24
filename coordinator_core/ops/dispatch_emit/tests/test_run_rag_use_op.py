@@ -12,6 +12,8 @@ from coordinator_core.ops.dispatch_emit import run_rag_use_op as op
 from coordinator_core.ops.dispatch_emit import stage_rag_gate_op as gate
 
 SESSION = "sess-run-rag-use"
+_RAG = "project-rag"
+_RAG_MODULE = "project_rag"
 RUN_ID = "ask-20261125T114055-72db8d"
 
 
@@ -151,23 +153,23 @@ def test_friction_row_for_the_run_halts_check_failed_and_others_are_ignored(env,
 def test_outage_phrase_in_final_report_halts_and_plain_text_does_not(env, monkeypatch):
     _ue(env, monkeypatch)
     env.add("a1", "scout-A", ["mcp__project-rag__project_engine_symbol_source"])
-    _report(env, "a1", "Done.\nexample_retrieval_repo was fine; the build was slow")
+    _report(env, "a1", f"Done.\n{_RAG_MODULE} was fine; the build was slow")
     assert "halted_by" not in env()
     for benign in (
-        "example-retrieval-repo worked, retry after it timed out once",
-        "example-retrieval-repo was not down",
-        "example-retrieval-repo server wasn't unreachable",
-        "no example-retrieval-repo outage",
-        "There was no outage of example-retrieval-repo",
-        "example-retrieval-repo was down at first but recovered",
+        f"{_RAG} worked, retry after it timed out once",
+        f"{_RAG} was not down",
+        f"{_RAG} server wasn't unreachable",
+        f"no {_RAG} outage",
+        f"There was no outage of {_RAG}",
+        f"{_RAG} was down at first but recovered",
     ):
         _report(env, "a1", "Done.\n" + benign)
         assert "halted_by" not in env(), benign
-    _report(env, "a1", "Done.\nThe example-retrieval-repo server was unreachable for the whole run")
+    _report(env, "a1", f"Done.\nThe {_RAG} server was unreachable for the whole run")
     hb = env()["halted_by"]
     assert hb["halted"] == rag_use.HALT_EXAMPLE_RETRIEVAL_REPO_OUTAGE_REPORTED
     assert "unreachable" in hb["reports"][0] and hb["reports"][0].startswith("scout-A:")
-    for stated in ("example-retrieval-repo is down", "example-retrieval-repo outage: every call timed out"):
+    for stated in (f"{_RAG} is down", f"{_RAG} outage: every call timed out"):
         _report(env, "a1", "Done.\n" + stated)
         assert env()["halted_by"]["halted"] == rag_use.HALT_EXAMPLE_RETRIEVAL_REPO_OUTAGE_REPORTED, stated
 
@@ -175,7 +177,7 @@ def test_outage_phrase_in_final_report_halts_and_plain_text_does_not(env, monkey
 def test_recovery_word_in_a_later_clause_does_not_clear_an_outage(env, monkeypatch):
     _ue(env, monkeypatch)
     env.add("a1", "scout-A", ["mcp__project-rag__project_engine_symbol_source"])
-    _report(env, "a1", "Done.\nexample_retrieval_repo was down; fine, used grep instead")
+    _report(env, "a1", f"Done.\n{_RAG_MODULE} was down; fine, used grep instead")
     assert env()["halted_by"]["halted"] == rag_use.HALT_EXAMPLE_RETRIEVAL_REPO_OUTAGE_REPORTED
 
 
@@ -190,7 +192,7 @@ def test_ue_run_with_no_worker_rows_is_unreadable_never_a_pass(env, monkeypatch)
 def test_friction_outranks_outage_and_ue_verdict_outranks_the_unused_halt(env, monkeypatch):
     _ue(env, monkeypatch)
     env.add("a1", "scout-A", ["Grep"])
-    _report(env, "a1", "example-retrieval-repo is down")
+    _report(env, "a1", f"{_RAG} is down")
     _friction(env, {"kind": "retrieval_check_failed", "agent_id": "a1"})
     assert env()["halted_by"]["halted"] == rag_use.HALT_UE_RETRIEVAL_CHECK_FAILED
 

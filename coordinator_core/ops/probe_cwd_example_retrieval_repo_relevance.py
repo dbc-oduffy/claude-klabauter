@@ -82,6 +82,8 @@ Emits ZERO OR MORE lines following the AC-9 visibility matrix.
 Exit 0 always.
 """
 
+# trap: built from the quoted slug the publish scrub keeps; spelled whole, the published copy names nothing a box resolves.
+_UE_ADDON = "project-rag" + "-ue-addon"
 _ENGINE_CORPUS_RE = re.compile(r"engine.?corpus", re.IGNORECASE)
 
 
@@ -355,7 +357,7 @@ def main(argv: List[str]) -> int:
     engine_corpus_ok = False
     if is_ue:
         ue_addon_sentinel = os.path.join(
-            home_base, ".claude", "plugins", "example-retrieval-repo-ue-addon", "data",
+            home_base, ".claude", "plugins", _UE_ADDON, "data",
             "doctor-last-run.json",
         )
         engine_corpus_ok = _engine_corpus_ok(ue_addon_sentinel)

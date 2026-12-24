@@ -6,6 +6,8 @@ import pytest
 from coordinator_core.install import host_install_codex as hic
 from pathlib import Path
 
+_PORT_ENV = f"{'project_rag'.upper()}_HTTP_PORT"
+
 
 def _env(tmp_path, **extra):
     env = {"PATH": str(tmp_path / "emptybin"), "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
@@ -98,7 +100,7 @@ def test_foreign_differing_entry_is_drift_never_overwritten(tmp_path: Path, orig
 
 def test_stale_managed_block_is_rewritten_when_env_url_changes(tmp_path: Path) -> None:
     hic.apply(tmp_path, _env(tmp_path))
-    env = _env(tmp_path, EXAMPLE_RETRIEVAL_REPO_HTTP_PORT="9001")
+    env = _env(tmp_path, **{_PORT_ENV: "9001"})
     r = hic.apply(tmp_path, env)
     assert r.mcp == hic.MCP_WRITTEN
     text = _cfg(tmp_path).read_text()

@@ -8,6 +8,8 @@ import pytest
 from coordinator_core.install import host_install_agy as hia
 from pathlib import Path
 
+_HOST_ENV, _PORT_ENV = (f"{'project_rag'.upper()}_HTTP_{part}" for part in ("HOST", "PORT"))
+
 
 def _env(tmp_path, **extra):
     env = {"PATH": str(tmp_path / "emptybin"), "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
@@ -166,7 +168,7 @@ def test_hooks_json_never_written(tmp_path: Path) -> None:
 
 
 def test_env_overrides_url(tmp_path: Path) -> None:
-    hia.apply(tmp_path, _env(tmp_path, EXAMPLE_RETRIEVAL_REPO_HTTP_HOST="localhost", EXAMPLE_RETRIEVAL_REPO_HTTP_PORT="9001"))
+    hia.apply(tmp_path, _env(tmp_path, **{_HOST_ENV: "localhost", _PORT_ENV: "9001"}))
     got = json.loads(_cfg(tmp_path).read_text())
     assert got["mcpServers"]["project-rag"]["serverUrl"] == "http://localhost:9001/mcp"
 

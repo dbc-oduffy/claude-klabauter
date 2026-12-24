@@ -258,3 +258,13 @@ def test_the_write_profile_never_overlaps_another_install(worker, mounted, tmp_p
 
     assert held == [True]
     assert status["verdict"] == "ready"
+
+
+def test_a_registry_root_is_read_through_the_bounded_spawner(worker, monkeypatch, tmp_path):
+    cli = tmp_path / "ml.py"
+    cli.write_text("import sys\nprint(sys.argv[2] == 'repos.engine' and %r or '')\n" % str(tmp_path))
+    monkeypatch.setattr(worker.cloud_setup, "_machine_local_argv", lambda: [sys.executable, str(cli)])
+    assert worker._registry_root("repos.engine") == str(tmp_path)
+    assert worker._registry_root("repos.absent") is None
+    monkeypatch.setattr(worker.machine_local_spawn, "run_bounded", lambda _argv: None)
+    assert worker._registry_root("repos.engine") is None
