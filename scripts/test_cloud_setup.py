@@ -64,6 +64,16 @@ def _isolate_host_paths(cloud_mod, tmp_path, monkeypatch):
     breaks every engine CLI on the box."""
     monkeypatch.setattr(cloud_mod, "SHIM_DIR", tmp_path / "host-shims")
     monkeypatch.setattr(cloud_mod, "ENGINE_CURRENT_LINK", tmp_path / "host-engine-current")
+    monkeypatch.setattr(cloud_mod, "DEFAULT_SETTINGS_HOME_LINK", tmp_path / "host-default-settings-home")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_box_mounts(cloud_mod, tmp_path, monkeypatch):
+    """Keep every arm off the checkouts mounted on the box that runs it, and so off its readiness file."""
+    empty = tmp_path / "no-mounts"
+    monkeypatch.setattr(cloud_mod, "SESSION_SOURCE_ROOTS", (empty,))
+    monkeypatch.setattr(cloud_mod, "retrieval_search_roots", lambda: [empty])
+    monkeypatch.delenv(cloud_mod.RETRIEVAL_ROOT_ENV, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -632,3 +642,374 @@ def test_any_argument_short_circuits_before_provisioning(monkeypatch, capsys, cl
     monkeypatch.setattr(cloud_mod, "host_precondition_met", _boom)
     assert cloud_mod.main(argv) == code
     assert capsys.readouterr().out.strip()
+
+
+# ---------------------------------------------------------------------------
+# Published indexes land before launch
+# ---------------------------------------------------------------------------
+
+_NOTHING_PUBLISHED = {"verdict": "scratch_required", "recovery_action": "publish_index", "reasons": [["", "no index is published"]]}
+_NO_ACCESS = {"verdict": "scratch_required", "recovery_action": "github_access", "reasons": [["", "no GitHub access"]]}
+_DID_NOT_LAND = {"verdict": "scratch_required", "recovery_action": "none", "reasons": [["abc", "sha256 mismatch"]]}
+_LANDED = {"verdict": "landed", "commit_sha": "abc", "reasons": []}
+
+
+@pytest.fixture()
+def worker_mod(cloud_mod, monkeypatch, tmp_path):
+    """The readiness worker, bound to this test's `cloud_setup` module and to `tmp_path`."""
+    monkeypatch.setitem(sys.modules, "cloud_setup", cloud_mod)
+    monkeypatch.syspath_prepend(str(_CLOUD_SETUP_PY_PATH.parent))
+    spec = importlib.util.spec_from_file_location("rag_work_target_index", _CLOUD_SETUP_PY_PATH.with_name("rag_work_target_index.py"))
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "rag_work_target_index", module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "STATUS_PATH", tmp_path / "readiness.json")
+    monkeypatch.setattr(module, "LOG_PATH", tmp_path / "worker.log")
+    monkeypatch.setattr(cloud_mod, "_github_owner_repo", lambda checkout: f"acme/{checkout.name}")
+    return module
+
+
+def _retrieval_box(cloud_mod, monkeypatch, tmp_path, lands: dict, *, exit_code=0):
+    """Mounted checkouts named by `lands`, a retrieval CLI answering each pull with its `land` report."""
+    mounts = tmp_path / "mounts"
+    for name in lands:
+        (mounts / name / ".git").mkdir(parents=True)
+    rag = mounts / cloud_mod.RETRIEVAL_REPO_SLUG
+    (rag / f"{cloud_mod.RETRIEVAL_MODULE_PREFIX}_cli.py").write_text("")
+    monkeypatch.setattr(cloud_mod, "retrieval_search_roots", lambda: [mounts])
+    monkeypatch.setattr(cloud_mod, "session_source_roots", lambda: [mounts])
+    monkeypatch.setattr(cloud_mod, "_github_owner_repo", lambda checkout: f"acme/{checkout.name}")
+    monkeypatch.delenv(cloud_mod.SESSION_FOCUS_ENV, raising=False)
+    calls: list = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        done = _Ok()
+        if "pull-repo-bundle" in argv:
+            land = lands[Path(argv[argv.index("--project-root") + 1]).name]
+            done.returncode = 3 if land["verdict"] == "scratch_required" else 0
+            done.stdout = "a warning line\n" + json.dumps({"land": land})
+        return done
+
+    monkeypatch.setattr(cloud_mod.subprocess, "run", run)
+    report = cloud_mod.Report()
+    report.rag_roots[cloud_mod.RETRIEVAL_REPO_SLUG] = str(rag)
+    report.rag_install = {"exit_code": exit_code, "project_root": str(rag)}
+    report.machine_local_keys = {cloud_mod.sibling_repo_key(name): str(mounts / name) for name in lands}
+    return report, calls
+
+
+def _pulled(calls):
+    return [Path(a[a.index("--project-root") + 1]).name for a in calls if "pull-repo-bundle" in a]
+
+
+def test_an_installer_that_failed_on_its_daemon_does_not_block_the_index(cloud_mod, monkeypatch, tmp_path):
+    slug = cloud_mod.RETRIEVAL_REPO_SLUG
+    report, calls = _retrieval_box(cloud_mod, monkeypatch, tmp_path, {slug: _LANDED, "widgets": _LANDED}, exit_code=1)
+    cloud_mod.land_example_retrieval_repo_repo_bundle(report)
+    assert _pulled(calls) == [slug, "widgets"], "every mounted repo is pulled, not only the focus"
+    assert {o["state"] for o in report.rag_bundle_pull.values()} == {"ready"}
+
+
+def test_a_landed_index_is_registered_or_the_daemon_never_answers_for_it(cloud_mod, monkeypatch, tmp_path):
+    report, calls = _retrieval_box(cloud_mod, monkeypatch, tmp_path, {cloud_mod.RETRIEVAL_REPO_SLUG: _LANDED})
+    cloud_mod.land_example_retrieval_repo_repo_bundle(report)
+    assert [("--register-only" in argv) for argv in calls] == [False, True]
+
+
+def test_an_install_still_running_is_named_as_the_reason_nothing_was_pulled(cloud_mod, monkeypatch, tmp_path):
+    report, calls = _retrieval_box(cloud_mod, monkeypatch, tmp_path, {cloud_mod.RETRIEVAL_REPO_SLUG: _LANDED}, exit_code=None)
+    cloud_mod.land_example_retrieval_repo_repo_bundle(report)
+    assert calls == [] and "did not run to an end" in report.rag_bundle_pull["skipped"]
+
+
+def test_a_repo_that_publishes_nothing_is_not_a_failure_and_an_unlanded_one_is(cloud_mod, monkeypatch, tmp_path):
+    slug = cloud_mod.RETRIEVAL_REPO_SLUG
+    report, _calls = _retrieval_box(
+        cloud_mod, monkeypatch, tmp_path,
+        {slug: _LANDED, "plain": _NOTHING_PUBLISHED, "private": _NO_ACCESS, "torn": _DID_NOT_LAND},
+    )
+    with pytest.raises(RuntimeError) as failed:
+        cloud_mod.land_example_retrieval_repo_repo_bundle(report)
+    assert "acme/private (no GitHub access)" in str(failed.value) and "acme/torn (sha256 mismatch)" in str(failed.value)
+    assert "acme/plain" not in str(failed.value)
+    states = {name: outcome["state"] for name, outcome in report.rag_bundle_pull.items()}
+    assert states == {f"acme/{slug}": "ready", "acme/plain": "no_published_index", "acme/private": "failed", "acme/torn": "failed"}
+
+
+def test_pulls_share_one_pre_launch_budget(cloud_mod, monkeypatch, tmp_path):
+    slug = cloud_mod.RETRIEVAL_REPO_SLUG
+    report, calls = _retrieval_box(cloud_mod, monkeypatch, tmp_path, {slug: _LANDED, "widgets": _LANDED})
+    monkeypatch.setattr(cloud_mod, "RAG_BUNDLE_BOOT_BUDGET_S", 0)
+    with pytest.raises(RuntimeError, match="budget was spent"):
+        cloud_mod.land_example_retrieval_repo_repo_bundle(report)
+    assert calls == []
+
+
+def test_a_pull_with_no_report_is_a_failure_carrying_its_last_line(cloud_mod):
+    outcome = cloud_mod.pull_outcome(2, "usage\nerror: --no-scratch is retired")
+    assert outcome == {"state": "failed", "reason": "exit 2: error: --no-scratch is retired"}
+
+
+def test_a_failed_pull_reads_not_ready_at_once_and_only_an_unpublished_target_reaches_the_worker(cloud_mod, worker_mod, monkeypatch, tmp_path):
+    slug = cloud_mod.RETRIEVAL_REPO_SLUG
+    report, _calls = _retrieval_box(
+        cloud_mod, monkeypatch, tmp_path, {slug: _LANDED, "plain": _NOTHING_PUBLISHED, "torn": _DID_NOT_LAND, "bare": _NOTHING_PUBLISHED})
+    monkeypatch.setenv(cloud_mod.SESSION_FOCUS_ENV, "repos.bare,repos.torn")
+    with pytest.raises(RuntimeError):
+        cloud_mod.land_example_retrieval_repo_repo_bundle(report)
+    monkeypatch.setattr(cloud_mod, "work_target_script", lambda r: Path(worker_mod.__file__))
+    spawned = []
+    monkeypatch.setattr(cloud_mod.subprocess, "Popen", lambda argv, **kw: spawned.append(argv) or type("P", (), {"pid": 7})())
+    cloud_mod.start_work_target_indexing(report)
+    (argv,) = spawned
+    assert argv[1:] == [worker_mod.__file__, "repos.bare"]
+    targets = worker_mod.read_status()["targets"]
+    assert {k: t["state"] for k, t in targets.items()} == {
+        cloud_mod.sibling_repo_key(slug): "ready", "repos.plain": "no_published_index", "repos.torn": "failed", "repos.bare": "queued"}
+    targets.pop("repos.bare")
+    worker_mod.write_status({"targets": targets})
+    assert worker_mod.read_status()["verdict"] == "not_ready"
+
+
+def test_a_session_run_with_no_arguments_lands_every_repo_boot_could_not(cloud_mod, worker_mod, monkeypatch, tmp_path):
+    worker_mod.write_status({"targets": {
+        "repos.done": {"root": "/d", "state": "ready"}, "repos.a": {"root": "/a", "state": "failed"},
+        "repos.b": {"root": "/b", "state": "failed"}, "repos.plain": {"root": "/p", "state": "no_published_index"}}})
+    monkeypatch.setenv(cloud_mod.SESSION_FOCUS_ENV, "repos.a")
+    monkeypatch.setattr(cloud_mod, "host_precondition_met", lambda: (True, ""))
+    monkeypatch.setattr(cloud_mod, "locate_existing_checkout", lambda slug: tmp_path)
+    monkeypatch.setattr(cloud_mod, "mounted_sibling_checkouts", lambda: {
+        "repos.a": Path("/a"), "repos.same_root_other_key": Path("/d"), "repos.new": Path("/n")})
+    seen = []
+    monkeypatch.setattr(worker_mod, "run", lambda keys, root, may_build=None: seen.append((keys(), may_build)) or {"verdict": "ready"})
+    assert worker_mod.main([]) == 0
+    assert seen == [(["repos.a", "repos.b", "repos.new"], ["repos.a"])]
+
+
+def test_no_worker_starts_when_everything_landed(cloud_mod, worker_mod, monkeypatch, tmp_path):
+    report, _calls = _retrieval_box(cloud_mod, monkeypatch, tmp_path, {cloud_mod.RETRIEVAL_REPO_SLUG: _LANDED, "plain": _NOTHING_PUBLISHED})
+    cloud_mod.land_example_retrieval_repo_repo_bundle(report)
+    monkeypatch.setattr(cloud_mod, "work_target_script", lambda r: Path(worker_mod.__file__))
+    monkeypatch.setattr(cloud_mod.subprocess, "Popen", lambda *a, **k: pytest.fail("nothing is owed"))
+    cloud_mod.start_work_target_indexing(report)
+    assert worker_mod.read_status()["verdict"] == "ready"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "may_build", "state", "installs", "builds"),
+    [
+        ({"state": "ready"}, ["repos.a"], "ready", False, False),
+        ({"state": "failed", "reason": "x"}, ["repos.a"], "failed", False, False),
+        ({"state": "no_published_index", "reason": "x"}, [], "no_published_index", False, False),
+        ({"state": "no_published_index", "reason": "x"}, ["repos.a"], "ready", True, True),
+    ],
+    ids=["landed", "pull-failed", "unpublished-bystander", "unpublished-work-target"],
+)
+def test_only_an_unpublished_work_target_installs_or_builds_anything(
+    worker_mod, monkeypatch, tmp_path, outcome, may_build, state, installs, builds
+):
+    runs = []
+    monkeypatch.setattr(worker_mod, "_run", lambda argv, log: runs.append(argv) or 0)
+    monkeypatch.setattr(worker_mod, "_write_profile_missing", lambda: True)
+    monkeypatch.setattr(worker_mod, "detect_kind", lambda *a: "python")
+    monkeypatch.setattr(worker_mod, "pull_index", lambda cli, root, log, replace=False: dict(outcome))
+    status = worker_mod.run(["repos.a"], str(tmp_path), {"repos.a": str(tmp_path)}, may_build=may_build)
+    assert status["targets"]["repos.a"]["state"] == state
+    pip = [a for a in runs if "pip" in a]
+    assert bool(pip) is installs and all("--use-pep517" in a for a in pip)
+    assert any(x.startswith("--producers=") for a in runs for x in a) is builds
+
+
+def test_the_worker_pulls_again_after_a_failure_and_reads_its_own_attempts_report(worker_mod, monkeypatch, tmp_path):
+    answers = [(3, _NO_ACCESS), (0, _LANDED)]
+
+    def run(argv, log):
+        rc, land = answers.pop(0)
+        log.write((json.dumps({"land": land}) + "\n").encode())
+        log.flush()
+        return rc
+
+    monkeypatch.setattr(worker_mod, "_run", run)
+    with open(tmp_path / "worker.log", "ab") as log:
+        assert worker_mod.pull_index("cli", str(tmp_path / "a"), log, sleep=lambda s: None)["state"] == "ready"
+    assert not answers
+
+
+def test_a_pull_that_hung_is_not_waited_on_again(worker_mod, monkeypatch, tmp_path):
+    runs = []
+    monkeypatch.setattr(worker_mod, "_run", lambda argv, log: runs.append(argv) or worker_mod._TIMEOUT_RC)
+    with open(tmp_path / "worker.log", "ab") as log:
+        assert worker_mod.pull_index("cli", str(tmp_path / "a"), log, sleep=lambda s: None)["state"] == "failed"
+    assert len(runs) == 1
+
+
+def test_a_retry_keeps_the_root_setup_recorded_for_a_checkout_outside_the_mounts(worker_mod, monkeypatch, tmp_path):
+    clone = tmp_path / "root" / "clone"
+    clone.mkdir(parents=True)
+    worker_mod.write_status({"targets": {"repos.clone": {"root": str(clone), "state": "failed"}}})
+    monkeypatch.setattr(worker_mod, "_run", lambda argv, log: 0)
+    monkeypatch.setattr(worker_mod.cloud_setup, "mounted_sibling_checkouts", lambda: {})
+    monkeypatch.setattr(worker_mod, "pull_index", lambda cli, root, log, replace=False: {"state": "ready"})
+    status = worker_mod.run(worker_mod.unfinished_keys, str(tmp_path))
+    assert (status["targets"]["repos.clone"]["root"], status["verdict"]) == (str(clone), "ready")
+
+
+def test_only_a_repo_boot_left_without_an_index_is_replaced(worker_mod, monkeypatch, tmp_path):
+    root = str(tmp_path)
+    worker_mod.write_status({"targets": {"repos.a": {"root": root, "state": "failed"}, "repos.b": {"root": root, "state": "ready"}}})
+    replaced = {}
+    monkeypatch.setattr(worker_mod, "_run", lambda argv, log: 0)
+    monkeypatch.setattr(worker_mod, "resolve_roots", lambda keys, known=None: {k: f"{root}/{k}" for k in keys})
+    monkeypatch.setattr(worker_mod, "pull_index", lambda cli, r, log, replace=False: replaced.update({Path(r).name: replace}) or {"state": "ready"})
+    worker_mod.run(["repos.a", "repos.b"], root)
+    assert replaced == {"repos.a": True, "repos.b": False}
+
+
+@pytest.fixture()
+def hook_box(cloud_mod, worker_mod, monkeypatch, tmp_path):
+    """A session whose setup landed nothing for `repos.a` and `repos.b`; `lands` answers each pull."""
+    lands = {"a": _LANDED, "b": _LANDED}
+    argvs = []
+
+    def run(argv, **kw):
+        argvs.append((argv, kw["timeout"]))
+        name = Path(argv[argv.index("--project-root") + 1]).name
+        kw["stdout"].write((json.dumps({"land": lands[name]}) + "\n").encode())
+        done = _Ok()
+        done.returncode = 3 if "pull-repo-bundle" in argv and lands[name]["verdict"] == "scratch_required" else 0
+        return done
+
+    monkeypatch.setattr(cloud_mod, "host_precondition_met", lambda: (True, ""))
+    monkeypatch.setattr(cloud_mod, "locate_existing_checkout", lambda slug: tmp_path)
+    monkeypatch.setattr(cloud_mod, "mounted_sibling_checkouts", lambda: {"repos.a": Path("/m/a"), "repos.b": Path("/m/b")})
+    monkeypatch.setattr(worker_mod, "_github_answers", lambda: True)
+    monkeypatch.setattr(worker_mod.subprocess, "run", run)
+    worker_mod.write_status({"targets": {k: {"root": f"/m/{k[-1]}", "state": "failed", "reason": "403"} for k in ("repos.a", "repos.b")}})
+    return worker_mod, lands, argvs
+
+
+def test_the_session_hook_lands_what_setup_could_not_then_costs_nothing(hook_box, capsys):
+    worker, _lands, argvs = hook_box
+    assert worker.main(["--session-start"]) == 0
+    assert "ready for repos.a, repos.b" in capsys.readouterr().out
+    assert worker.read_status()["verdict"] == "ready"
+    assert all(timeout <= worker.SESSION_START_LIMIT_S for _argv, timeout in argvs)
+    done = len(argvs)
+    assert worker.main(["--session-start"]) == 0
+    assert len(argvs) == done and capsys.readouterr().out == "", "a resume with the index in place runs nothing"
+
+
+def test_the_session_hook_never_builds_and_names_what_failed(hook_box, capsys, monkeypatch):
+    worker, lands, argvs = hook_box
+    monkeypatch.setattr(worker, "_build_locally", lambda *a: pytest.fail("no local indexing at session start"))
+    lands.update(a=_NOTHING_PUBLISHED, b=_DID_NOT_LAND)
+    assert worker.main(["--session-start"]) == 0
+    assert "failed for repos.b (sha256 mismatch)" in capsys.readouterr().out
+    assert {k: t["state"] for k, t in worker.read_status()["targets"].items()} == {"repos.a": "no_published_index", "repos.b": "failed"}
+    assert len(argvs) == 2, "one attempt per repo"
+
+
+def test_the_session_hook_never_fails_the_session(hook_box, capsys, monkeypatch):
+    worker, _lands, argvs = hook_box
+    monkeypatch.setattr(worker, "_github_answers", lambda: False)
+    assert worker.main(["--session-start"]) == 0
+    assert argvs == [] and "GitHub did not answer" in capsys.readouterr().out
+    monkeypatch.setattr(worker, "_github_answers", lambda: 1 / 0)
+    assert worker.main(["--session-start"]) == 0
+    assert "ZeroDivisionError" in capsys.readouterr().out
+
+
+def test_the_session_hook_gives_up_on_a_lock_it_cannot_have_in_time(hook_box, capsys, monkeypatch):
+    worker, _lands, argvs = hook_box
+    monkeypatch.setattr(worker, "SESSION_START_LIMIT_S", 0.3)
+    with worker._exclusive() as held:
+        assert held
+        assert worker.main(["--session-start"]) == 0
+    assert argvs == [] and "another run is still downloading" in capsys.readouterr().out
+
+
+def test_a_second_run_finds_the_first_ones_work_done(hook_box, capsys):
+    import threading
+
+    worker, _lands, argvs = hook_box
+    with worker._exclusive():
+        second = threading.Thread(target=worker.run, args=(worker.unfinished_keys, "/rag"), kwargs={"may_build": []})
+        second.start()
+        worker.write_status({"targets": {k: {"root": f"/m/{k[-1]}", "state": "ready"} for k in ("repos.a", "repos.b")}})
+    second.join(10)
+    assert argvs == []
+
+
+def test_a_slow_local_build_neither_blocks_nor_overwrites_another_runs_pulls(hook_box, monkeypatch):
+    worker, lands, _argvs = hook_box
+    lands["a"] = _NOTHING_PUBLISHED
+
+    def build(cli, rag_root, entry, status, log):
+        assert worker.main(["--session-start"]) == 0
+        entry["state"] = "ready"
+
+    monkeypatch.setattr(worker, "_build_locally", build)
+    worker.run(["repos.a"], "/rag")
+    assert {k: t["state"] for k, t in worker.read_status()["targets"].items()} == {"repos.a": "ready", "repos.b": "ready"}
+
+
+def test_the_index_hook_is_registered_once_beside_the_hooks_already_there(cloud_mod, monkeypatch, tmp_path):
+    monkeypatch.setattr(cloud_mod, "_claude_home", lambda: tmp_path)
+    monkeypatch.setattr(cloud_mod, "retrieval_half_skipped", lambda report: False)
+    monkeypatch.setattr(cloud_mod, "work_target_script", lambda report: Path("/engine/scripts/rag_work_target_index.py"))
+    cloud_mod.register_path_probe_hook(cloud_mod.Report())
+    for _ in range(2):
+        cloud_mod.register_index_hook(cloud_mod.Report())
+    probe, index = json.loads((tmp_path / "settings.json").read_text())["hooks"]["SessionStart"]
+    assert "cloud_path_probe.py" in probe["hooks"][0]["command"]
+    assert index["matcher"] == "startup|resume"
+    assert index["hooks"][0]["command"].endswith("rag_work_target_index.py --session-start")
+    source = _CLOUD_SETUP_PY_PATH.read_text(encoding="utf-8")
+    assert source.index('"start work-target indexing"') < source.index('run_step("register index session-start hook"')
+
+
+def test_the_kind_probe_names_the_module_the_host_checkout_ships(cloud_mod, worker_mod, monkeypatch):
+    seen = []
+    done = _Ok()
+    done.stdout = "python\n"
+    monkeypatch.setattr(worker_mod.subprocess, "run", lambda argv, **kw: seen.append(argv[2]) or done)
+    assert worker_mod.detect_kind("/rag", "/repo") == "python"
+    assert f"from {cloud_mod.RETRIEVAL_MODULE_PREFIX}_core.project_type" in seen[0]
+
+
+def test_arm_turns_the_installers_launcher_entry_back_into_one_that_starts_the_daemon(cloud_mod, monkeypatch, tmp_path):
+    """Claude Code runs a headersHelper only for an http entry, and the stdio launcher starts no daemon."""
+    config = tmp_path / ".claude.json"
+    config.write_text(json.dumps({"keep": 1, "mcpServers": {
+        "other": {}, cloud_mod.RETRIEVAL_REPO_SLUG: {"type": "stdio", "command": "/launcher", "args": []}}}), encoding="utf-8")
+    monkeypatch.setattr(cloud_mod, "_claude_json_path", lambda: config)
+    monkeypatch.setattr(cloud_mod, "_connect_helper_path", lambda: tmp_path / "helper.py")
+    prefix = cloud_mod.RETRIEVAL_MODULE_PREFIX
+    ensure = tmp_path / "rag" / f"{prefix}_scripts" / f"ensure_{prefix}_server.py"
+    ensure.parent.mkdir(parents=True)
+    ensure.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cloud_mod, "_expected_daemon_url", lambda _root: ("http://127.0.0.1:9/mcp", "x"))
+    report = cloud_mod.Report()
+    report.rag_roots[cloud_mod.RETRIEVAL_REPO_SLUG] = str(tmp_path / "rag")
+    report.rag_install = {"exit_code": 0, "project_root": "/work/proj"}
+
+    cloud_mod.arm_retrieval_connect_helper(report)
+
+    data = json.loads(config.read_text(encoding="utf-8"))
+    assert data["mcpServers"] == {"other": {}, cloud_mod.RETRIEVAL_REPO_SLUG: {
+        "type": "http", "url": "http://127.0.0.1:9/mcp", "headersHelper": cloud_mod._connect_helper_command()}}
+    assert data["keep"] == 1
+
+
+def test_the_history_fetch_starts_after_the_pull_that_needs_the_same_lock(cloud_mod):
+    source = _CLOUD_SETUP_PY_PATH.read_text(encoding="utf-8")
+    assert source.index('"land example-retrieval-repo repo bundle",') < source.index('run_step("deepen shallow checkouts"')
+
+
+def test_an_unlocated_retrieval_checkout_does_not_fail_the_declared_preboots(cloud_mod, monkeypatch):
+    monkeypatch.setattr(cloud_mod, "mounted_sibling_checkouts", lambda: {})
+    report = cloud_mod.Report()
+    report.rag_roots[cloud_mod.RETRIEVAL_REPO_SLUG] = None
+    cloud_mod.run_declared_cloud_preboots(report)
+    assert report.cloud_preboots == []
