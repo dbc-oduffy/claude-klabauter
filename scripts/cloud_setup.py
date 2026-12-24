@@ -3348,7 +3348,7 @@ def _github_owner_repo(checkout: Path) -> str | None:
 RAG_BUNDLE_PULL_TIMEOUT_S = 600
 #: Ceiling for ALL pre-launch pulls together: they share the platform's setup-script budget
 #: with the install, and what does not land here is pulled again by the readiness worker.
-RAG_BUNDLE_BOOT_BUDGET_S = 150
+RAG_BUNDLE_BOOT_BUDGET_S = 120
 #: trap: the read profile cannot query vectors, and they are most of a bundle's bytes.
 RAG_BUNDLE_LAYERS = "structural,graph,scip,nav"
 
