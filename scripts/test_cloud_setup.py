@@ -978,6 +978,30 @@ def test_the_kind_probe_names_the_module_the_host_checkout_ships(cloud_mod, work
     assert f"from {cloud_mod.RETRIEVAL_MODULE_PREFIX}_core.project_type" in seen[0]
 
 
+def test_arm_turns_the_installers_launcher_entry_back_into_one_that_starts_the_daemon(cloud_mod, monkeypatch, tmp_path):
+    """Claude Code runs a headersHelper only for an http entry, and the stdio launcher starts no daemon."""
+    config = tmp_path / ".claude.json"
+    config.write_text(json.dumps({"keep": 1, "mcpServers": {
+        "other": {}, cloud_mod.RETRIEVAL_REPO_SLUG: {"type": "stdio", "command": "/launcher", "args": []}}}), encoding="utf-8")
+    monkeypatch.setattr(cloud_mod, "_claude_json_path", lambda: config)
+    monkeypatch.setattr(cloud_mod, "_connect_helper_path", lambda: tmp_path / "helper.py")
+    prefix = cloud_mod.RETRIEVAL_MODULE_PREFIX
+    ensure = tmp_path / "rag" / f"{prefix}_scripts" / f"ensure_{prefix}_server.py"
+    ensure.parent.mkdir(parents=True)
+    ensure.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cloud_mod, "_expected_daemon_url", lambda _root: ("http://127.0.0.1:9/mcp", "x"))
+    report = cloud_mod.Report()
+    report.rag_roots[cloud_mod.RETRIEVAL_REPO_SLUG] = str(tmp_path / "rag")
+    report.rag_install = {"exit_code": 0, "project_root": "/work/proj"}
+
+    cloud_mod.arm_retrieval_connect_helper(report)
+
+    data = json.loads(config.read_text(encoding="utf-8"))
+    assert data["mcpServers"] == {"other": {}, cloud_mod.RETRIEVAL_REPO_SLUG: {
+        "type": "http", "url": "http://127.0.0.1:9/mcp", "headersHelper": cloud_mod._connect_helper_command()}}
+    assert data["keep"] == 1
+
+
 def test_the_history_fetch_starts_after_the_pull_that_needs_the_same_lock(cloud_mod):
     source = _CLOUD_SETUP_PY_PATH.read_text(encoding="utf-8")
     assert source.index('"land example-retrieval-repo repo bundle",') < source.index('run_step("deepen shallow checkouts"')

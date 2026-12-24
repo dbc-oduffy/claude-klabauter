@@ -3871,7 +3871,10 @@ def _connect_helper_command() -> str:
 
 def _merge_retrieval_entry(fields: dict, *, replace: bool) -> tuple[Path, str | None]:
     """Write ``fields`` into ``mcpServers.<slug>`` of ``.claude.json``: as the whole entry
-    (``replace``), or merged over whatever entry is there. Every other key in the file is kept.
+    (``replace``), or merged over an http entry already there. Every other key in the file is kept.
+
+    trap: Claude Code runs a ``headersHelper`` only for an http entry, so any other type is
+    replaced, not merged into.
 
     Returns the config path and the read error of an unreadable file, which is replaced.
     """
@@ -3892,7 +3895,7 @@ def _merge_retrieval_entry(fields: dict, *, replace: bool) -> tuple[Path, str | 
     current = servers.get(RETRIEVAL_REPO_SLUG)
     if replace:
         current = {}
-    elif not isinstance(current, dict):
+    elif not isinstance(current, dict) or current.get("type") != "http":
         current = {"type": "http", "url": RETRIEVAL_MCP_DEFAULT_URL}
     servers[RETRIEVAL_REPO_SLUG] = {**current, **fields}
     data["mcpServers"] = servers
@@ -3913,9 +3916,8 @@ def arm_retrieval_connect_helper(report: Report) -> None:
     helper's port is re-derived from the checkout's truth source, like
     `verify_mcp_registration`.
 
-    Also re-asserts ``headersHelper`` on the entry: example-retrieval-repo's installer
-    can rewrite the entry to a bare ``{type, url}`` during the install that
-    just ran, and a helper file no entry names starts nothing.
+    Also re-asserts the http entry: example-retrieval-repo's installer has just replaced it with its
+    stdio launcher, which never starts the daemon, so after a container restart nothing would.
     """
     if retrieval_half_skipped(report):
         print("[cloud_setup] connect helper: probe-only — retrieval half not installed.")
@@ -3937,7 +3939,7 @@ def arm_retrieval_connect_helper(report: Report) -> None:
         install["project_root"],
     ]
     helper = _write_connect_helper(start_argv, url or RETRIEVAL_MCP_DEFAULT_URL)
-    _merge_retrieval_entry({"headersHelper": _connect_helper_command()}, replace=False)
+    _merge_retrieval_entry({"headersHelper": _connect_helper_command(), **({"url": url} if url else {})}, replace=False)
     report.connect_helper = {"path": str(helper), "start_argv": start_argv, "url": url}
     print(f"[cloud_setup] connect helper armed: {helper}")
 
