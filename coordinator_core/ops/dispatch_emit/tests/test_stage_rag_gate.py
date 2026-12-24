@@ -22,8 +22,8 @@ def _tool_use(msg_id, name):
 
 
 def _roles_file(plugin_root, **over):
-    data = {"gated": ["*scout*", "*reviewer*"], "exempt": ["*executor*"],
-            "ue_cadence": {"window_tool_calls": 3, "min_rag_calls": 1}}
+    data = {"gated_roles": ["scout"], "gated_role_suffixes": ["-reviewer"],
+            "providers": [{"tier": "ue", "ue_cadence": {"window_tool_calls": 3, "min_rag_calls": 1}}]}
     data.update(over)
     path = plugin_root / rag_use.GATED_ROLES_RELPATH
     path.parent.mkdir(parents=True, exist_ok=True)

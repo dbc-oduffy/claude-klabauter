@@ -43,7 +43,8 @@ def env(tmp_path, monkeypatch):
     agents: list[tuple[str, str]] = []
     plugin = tmp_path / "plugin" / rag_use.GATED_ROLES_RELPATH
     plugin.parent.mkdir(parents=True)
-    plugin.write_text(json.dumps({"gated": [], "exempt": [], "ue_cadence": {"window_tool_calls": 99, "min_rag_calls": 0}}),
+    plugin.write_text(json.dumps({"gated_roles": ["staff-eng"], "providers": [
+        {"tier": "ue", "ue_cadence": {"window_tool_calls": 99, "min_rag_calls": 1}}]}),
                       encoding="utf-8")
 
     def add(agent_id, agent_type, tools=(), final=None):

@@ -36,8 +36,8 @@ def env(tmp_path, monkeypatch):
     plugin = tmp_path / "plugin"
     roles = plugin / rag_use.GATED_ROLES_RELPATH
     roles.parent.mkdir(parents=True)
-    roles.write_text(json.dumps({"gated": ["*scout*"], "exempt": ["*executor*"],
-                                 "ue_cadence": {"window_tool_calls": 3, "min_rag_calls": 1}}), encoding="utf-8")
+    roles.write_text(json.dumps({"gated_roles": ["scout", "sizing-scout"], "providers": [
+        {"tier": "ue", "ue_cadence": {"window_tool_calls": 3, "min_rag_calls": 1}}]}), encoding="utf-8")
     wf = tmp_path / "projects" / "slug" / SESSION / "subagents" / "workflows" / "wf_one"
     wf.mkdir(parents=True)
     agents: list[tuple[str, str]] = []

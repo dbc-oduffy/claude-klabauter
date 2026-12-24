@@ -254,17 +254,75 @@ def _roles_file(tmp_path, payload):
     return tmp_path / "plug"
 
 
-def test_load_gated_roles_reads_the_doe_file(tmp_path):
-    root = _roles_file(tmp_path, {"gated": ["plan-author", "*reviewer"], "exempt": ["executor"],
-                                  "ue_cadence": {"window_tool_calls": 5, "min_rag_calls": 2}})
-    roles = rag_use.load_gated_roles(root)
-    assert roles["source"] == "file" and roles["gated"] == ["plan-author", "*reviewer"]
-    assert roles["ue_cadence"] == {"window_tool_calls": 5, "min_rag_calls": 2}
-    assert rag_use.is_gated("coordinator:plan-author", roles)
-    assert not rag_use.is_gated("coordinator:executor", roles)
+CONTRACT_ROLES = [
+    "sizing-scout", "prior-art-checker", "premise-checker", "plan-author", "enricher",
+    "repo-specialist", "research-specialist", "code-reviewer", "staff-eng", "coverage-auditor",
+    "research-scout", "research-synthesizer", "structured-synthesizer",
+]
 
 
-@pytest.mark.parametrize("payload", [None, "{not json", "[]", {"gated": []}])
+def _contract(**over):
+    return {
+        "schema": "project-rag" + "-gated-roles", "version": 1, "description": "d",
+        "tiers": ["none", "rag", "ue"], "halt_reasons": [], "halt_reason_notes": {},
+        "gated_roles": CONTRACT_ROLES, "gated_role_suffixes": ["-reviewer"], "nag_every": {"rag": 5, "ue": 3},
+        "providers": [
+            {"id": "other", "tier": "rag", "ue_cadence": {"window_tool_calls": 7, "min_rag_calls": 7}},
+            {"id": "unreal-engine-addons", "tier": "ue", "detect": ["ue-addon"],
+             "ue_cadence": {"window_tool_calls": 20, "min_rag_calls": 2}, "duty_text": "t"},
+        ],
+        **over,
+    }
+
+
+def test_load_gated_roles_reads_the_shipped_contract(tmp_path):
+    roles = rag_use.load_gated_roles(_roles_file(tmp_path, _contract()))
+    assert roles["source"] == "file" and "reason" not in roles
+    assert len(CONTRACT_ROLES) == 13 and roles["gated"] == [*CONTRACT_ROLES, "*-reviewer"]
+    assert roles["ue_cadence"] == {"window_tool_calls": 20, "min_rag_calls": 2}
+    assert roles["tool_prefix"] == rag_use.DEFAULT_TOOL_PREFIX
+    for t in (*CONTRACT_ROLES, "coordinator:staff-eng", "coordinator:code-reviewer", "game-dev:some-reviewer"):
+        assert rag_use.is_gated(t, roles), t
+    for t in ("coordinator:executor", "coordinator:test-runner", "coordinator:op-relay", "coordinator:repo-scout",
+              "coordinator:code-reviewer-weekly", "general-purpose"):
+        assert not rag_use.is_gated(t, roles), t
+
+
+def test_shipped_contract_cadence_judges_the_agent(tmp_path):
+    roles = rag_use.load_gated_roles(_roles_file(tmp_path, _contract()))
+    ok = _arow("plan-author", 2, positions=[0, 19], total=20)
+    assert rag_use.agent_rag_halt([ok], tier="ue", roles=roles) is None
+    low = _arow("plan-author", 2, positions=[0, 12], total=21)
+    assert rag_use.agent_rag_halt([low], tier="ue", roles=roles)["halted"] == rag_use.HALT_EXAMPLE_RETRIEVAL_REPO_CADENCE
+
+
+@pytest.mark.parametrize("providers", [None, [], ["x"], [{"tier": "ue"}],
+                                       [{"tier": "ue", "ue_cadence": {"window_tool_calls": 0, "min_rag_calls": 2}}]])
+def test_contract_without_a_usable_ue_cadence_keeps_its_roles_and_the_builtin_cadence(tmp_path, providers):
+    roles = rag_use.load_gated_roles(_roles_file(tmp_path, _contract(providers=providers)))
+    assert roles["source"] == "file" and rag_use.is_gated("coordinator:staff-eng", roles)
+    assert roles["ue_cadence"] == {"window_tool_calls": 12, "min_rag_calls": 1}
+
+
+def test_contract_tool_prefix_wins_when_carried(tmp_path):
+    roles = rag_use.load_gated_roles(_roles_file(tmp_path, _contract(tool_prefix="mcp__other__")))
+    assert roles["tool_prefix"] == "mcp__other__"
+
+
+def test_load_gated_roles_reads_the_published_plugin_layout(tmp_path, monkeypatch):
+    d = tmp_path / "published" / "contract"
+    d.mkdir(parents=True)
+    (d / ("project-rag" + "-gated-roles.json")).write_text(json.dumps(_contract()), encoding="utf-8")
+    assert rag_use.load_gated_roles(tmp_path / "published")["source"] == "file"
+    monkeypatch.setattr(
+        "coordinator_core.ops.dispatch_emit.plugin_review_overlay.installed_plugin_roots",
+        lambda *a, **k: [tmp_path / "absent", tmp_path / "published"],
+    )
+    roles = rag_use.load_gated_roles()
+    assert roles["source"] == "file" and roles["gated"][:13] == CONTRACT_ROLES
+
+
+@pytest.mark.parametrize("payload", [None, "{not json", "[]", {"gated_roles": []}, {"gated": ["plan-author"]}])
 def test_missing_or_bad_roles_file_falls_back_to_the_r3_list_and_says_so(tmp_path, payload):
     root = tmp_path / "empty" if payload is None else _roles_file(tmp_path, payload)
     roles = rag_use.load_gated_roles(root)

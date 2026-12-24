@@ -258,7 +258,7 @@ _GATED_FALLBACK = (
     "*sizing-scout*", "*plan-author*", "*enricher*", "*prior-art-checker*", "*premise-checker*",
     "*research*", "*specialist*", "*scout*", "*reviewer*", "*staff-eng*",
 )
-#: Fallback cadence when the DoE file is missing: one example-retrieval-repo call in every 12 tool calls.
+#: Fallback cadence when the DoE file is missing or registers no usable UE cadence: one example-retrieval-repo call in every 12 tool calls.
 _UE_CADENCE_FALLBACK = {"window_tool_calls": 12, "min_rag_calls": 1}
 
 
@@ -266,23 +266,43 @@ def _pattern_list(value: Any) -> list[str]:
     return [str(v).strip().lower() for v in value if str(v).strip()] if isinstance(value, list) else []
 
 
+def _gated_roles_file(root: Path) -> Optional[Path]:
+    # external-constraint: the published plugin keeps the contents of `coordinator/` at its own root.
+    for rel in (GATED_ROLES_RELPATH, GATED_ROLES_RELPATH.split("/", 1)[1]):
+        if (root / rel).is_file():
+            return root / rel
+    return None
+
+
+def _contract_ue_cadence(data: dict) -> dict:
+    providers = data.get("providers")
+    for provider in providers if isinstance(providers, list) else []:
+        cad = provider.get("ue_cadence") if isinstance(provider, dict) and provider.get("tier") == TIER_UE else None
+        if isinstance(cad, dict):
+            window, minimum = _as_int(cad.get("window_tool_calls")), _as_int(cad.get("min_rag_calls"))
+            if window > 0 and minimum > 0:
+                return {"window_tool_calls": window, "min_rag_calls": minimum}
+    return dict(_UE_CADENCE_FALLBACK)
+
+
 def load_gated_roles(plugin_root: str | Path | None = None) -> dict:
     """Gated-role config `{gated, exempt, ue_cadence, tool_prefix, source[, reason]}`.
 
     Reads `GATED_ROLES_RELPATH` under `plugin_root` (else the first
-    installed plugin root carrying it). A missing, unreadable or malformed file yields the built-in
+    installed plugin root carrying it): roles from `gated_roles`, one `*<suffix>` pattern per
+    `gated_role_suffixes` entry, the cadence from the provider at tier `ue`. The contract gates by
+    name and lists no exemptions, so `exempt` is empty for a file. A missing, unreadable or malformed file yields the built-in
     fallback with `source: "fallback"` and a `reason`, so the hard rule never lapses silently.
     Role entries are fnmatch patterns over the agent type (plugin prefix optional).
     """
     path: Optional[Path] = None
     if plugin_root is not None:
-        path = Path(plugin_root) / GATED_ROLES_RELPATH
+        path = _gated_roles_file(Path(plugin_root)) or Path(plugin_root) / GATED_ROLES_RELPATH
     else:
         try:
             from coordinator_core.ops.dispatch_emit.plugin_review_overlay import installed_plugin_roots
 
-            path = next((r / GATED_ROLES_RELPATH for r in installed_plugin_roots()
-                         if (r / GATED_ROLES_RELPATH).is_file()), None)
+            path = next(filter(None, map(_gated_roles_file, installed_plugin_roots())), None)
         except Exception:
             path = None
     fallback = {
@@ -298,16 +318,12 @@ def load_gated_roles(plugin_root: str | Path | None = None) -> dict:
             raise ValueError("not a JSON object")
     except (OSError, ValueError) as exc:
         return {**fallback, "reason": f"gated-roles file unreadable: {exc}"}
-    gated, exempt = _pattern_list(data.get("gated")), _pattern_list(data.get("exempt"))
+    gated = _pattern_list(data.get("gated_roles"))
     if not gated:
         return {**fallback, "reason": "gated-roles file lists no gated roles"}
-    cad = data.get("ue_cadence")
-    cadence = dict(_UE_CADENCE_FALLBACK)
-    if isinstance(cad, dict) and _as_int(cad.get("window_tool_calls")) > 0 and _as_int(cad.get("min_rag_calls")) > 0:
-        cadence = {"window_tool_calls": _as_int(cad["window_tool_calls"]),
-                   "min_rag_calls": _as_int(cad["min_rag_calls"])}
+    gated += ["*" + suffix for suffix in _pattern_list(data.get("gated_role_suffixes"))]
     prefix = data.get("tool_prefix")
-    return {"gated": gated, "exempt": exempt, "ue_cadence": cadence,
+    return {"gated": gated, "exempt": [], "ue_cadence": _contract_ue_cadence(data),
             "tool_prefix": prefix if isinstance(prefix, str) and prefix else DEFAULT_TOOL_PREFIX,
             "source": "file"}
 
