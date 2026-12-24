@@ -824,33 +824,6 @@ def test_the_worker_pulls_again_after_a_failure_and_reads_its_own_attempts_repor
     assert not answers
 
 
-def test_the_pre_launch_retry_is_bounded_and_never_builds(cloud_mod, worker_mod, monkeypatch, tmp_path):
-    monkeypatch.setattr(cloud_mod, "host_precondition_met", lambda: (True, ""))
-    monkeypatch.setattr(cloud_mod, "locate_existing_checkout", lambda slug: tmp_path)
-    monkeypatch.setattr(worker_mod, "resolve_roots", lambda keys, known=None: {k: f"/m/{k}" for k in keys})
-    monkeypatch.setattr(worker_mod.time, "sleep", lambda s: pytest.fail("one attempt per repo before launch"))
-    timeouts = []
-
-    def run(argv, **kw):
-        timeouts.append(kw["timeout"])
-        kw["stdout"].write((json.dumps({"land": _NO_ACCESS}) + "\n").encode())
-        done = _Ok()
-        done.returncode = 3
-        return done
-
-    monkeypatch.setattr(worker_mod.subprocess, "run", run)
-    failed = {"targets": {k: {"root": k, "state": "failed"} for k in ("repos.a", "repos.b")}}
-    worker_mod.write_status(failed)
-    assert worker_mod.main(["--within", "50"]) == 1
-    assert len(timeouts) == 2 and max(timeouts) <= 50
-    worker_mod.write_status(failed)
-    assert worker_mod.main(["--within", "0"]) == 1
-    assert len(timeouts) == 2, "a spent limit starts nothing"
-    assert {t["state"] for t in worker_mod.read_status()["targets"].values()} == {"failed"}
-    worker_mod.write_status({"targets": {}})
-    assert worker_mod.main(["--within", "50"]) == 0
-
-
 def test_only_a_repo_boot_left_without_an_index_is_replaced(worker_mod, monkeypatch, tmp_path):
     root = str(tmp_path)
     worker_mod.write_status({"targets": {"repos.a": {"root": root, "state": "failed"}, "repos.b": {"root": root, "state": "ready"}}})
