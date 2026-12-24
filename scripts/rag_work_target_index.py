@@ -97,7 +97,7 @@ def initial_status(roots: dict[str, str | None], rag_root: str) -> dict:
     return {
         "rag_root": rag_root,
         "log": str(LOG_PATH),
-        "remedy": f"{sys.executable} {Path(__file__).resolve()} <repos.key[,repos.key]>",
+        "remedy": f"{sys.executable} {Path(__file__).resolve()}",
         "targets": {
             key: {"root": root, "state": "queued" if root else "unresolved"}
             for key, root in roots.items()
@@ -138,12 +138,16 @@ BUNDLE_PULL_ATTEMPTS = 3
 BUNDLE_PULL_RETRY_S = 30.0
 
 
-def pull_index(cli: str, root: str, log, *, sleep=time.sleep) -> dict:
-    """Land `root`'s published index; the last attempt's `cloud_setup.pull_outcome`."""
+def pull_index(cli: str, root: str, log, *, replace: bool = False, sleep=time.sleep) -> dict:
+    """Land `root`'s published index; the last attempt's `cloud_setup.pull_outcome`.
+
+    `replace`: only for a root boot left without an index. A replacing pull swaps the store in
+    and rebinds the running daemon, whose handles are otherwise on the empty one it booted with.
+    """
     owner_repo = cloud_setup._github_owner_repo(Path(root))
     if not owner_repo:
         return {"state": cloud_setup.INDEX_NOT_PUBLISHED, "reason": "the checkout has no GitHub origin"}
-    argv = cloud_setup.pull_index_argv(cli, root, owner_repo)
+    argv = cloud_setup.pull_index_argv(cli, root, owner_repo, replace=replace)
     outcome: dict = {}
     for attempt in range(BUNDLE_PULL_ATTEMPTS):
         if attempt:
@@ -225,6 +229,7 @@ def run(keys: list[str], rag_root: str, known: dict[str, str] | None = None,
     """Finish `keys`, keeping what the readiness file already says about every other repo."""
     may_build = keys if may_build is None else may_build
     status = initial_status(resolve_roots(keys, known), rag_root)
+    boot_failed = set(unfinished_keys())
     others = ((read_status() or {}).get("targets") or {}).items()
     status["targets"].update({key: entry for key, entry in others if key not in status["targets"]})
     status["pid"] = os.getpid()
@@ -239,7 +244,7 @@ def run(keys: list[str], rag_root: str, known: dict[str, str] | None = None,
             entry["state"] = "indexing"
             write_status(status)
             started = time.monotonic()
-            outcome = pull_index(cli, entry["root"], log)
+            outcome = pull_index(cli, entry["root"], log, replace=key in boot_failed)
             if outcome["state"] == cloud_setup.INDEX_NOT_PUBLISHED and key in may_build:
                 rc = _run(cloud_setup.register_index_argv(cli, entry["root"]), log)
                 if rc == 0:

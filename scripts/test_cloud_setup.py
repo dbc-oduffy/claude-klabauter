@@ -801,7 +801,7 @@ def test_only_an_unpublished_work_target_installs_or_builds_anything(
     monkeypatch.setattr(worker_mod, "_run", lambda argv, log: runs.append(argv) or 0)
     monkeypatch.setattr(worker_mod, "_write_profile_missing", lambda: True)
     monkeypatch.setattr(worker_mod, "detect_kind", lambda *a: "python")
-    monkeypatch.setattr(worker_mod, "pull_index", lambda cli, root, log: dict(outcome))
+    monkeypatch.setattr(worker_mod, "pull_index", lambda cli, root, log, replace=False: dict(outcome))
     status = worker_mod.run(["repos.a"], str(tmp_path), {"repos.a": str(tmp_path)}, may_build=may_build)
     assert status["targets"]["repos.a"]["state"] == state
     pip = [a for a in runs if "pip" in a]
@@ -822,6 +822,17 @@ def test_the_worker_pulls_again_after_a_failure_and_reads_its_own_attempts_repor
     with open(tmp_path / "worker.log", "ab") as log:
         assert worker_mod.pull_index("cli", str(tmp_path / "a"), log, sleep=lambda s: None)["state"] == "ready"
     assert not answers
+
+
+def test_only_a_repo_boot_left_without_an_index_is_replaced(worker_mod, monkeypatch, tmp_path):
+    root = str(tmp_path)
+    worker_mod.write_status({"targets": {"repos.a": {"root": root, "state": "failed"}, "repos.b": {"root": root, "state": "ready"}}})
+    replaced = {}
+    monkeypatch.setattr(worker_mod, "_run", lambda argv, log: 0)
+    monkeypatch.setattr(worker_mod, "resolve_roots", lambda keys, known=None: {k: f"{root}/{k}" for k in keys})
+    monkeypatch.setattr(worker_mod, "pull_index", lambda cli, r, log, replace=False: replaced.update({Path(r).name: replace}) or {"state": "ready"})
+    worker_mod.run(["repos.a", "repos.b"], root)
+    assert replaced == {"repos.a": True, "repos.b": False}
 
 
 def test_the_kind_probe_names_the_module_the_host_checkout_ships(cloud_mod, worker_mod, monkeypatch):
