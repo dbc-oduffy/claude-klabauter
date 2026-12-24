@@ -1,7 +1,7 @@
 """MCP serving proof, not source-folder guessing, controls the UE solution label."""
 import json
 
-from coordinator_core.host_hooks.ue_route import REQUIRED_TOOLS, probe_example_retrieval_repo
+from coordinator_core.host_hooks.ue_route import _ADDON, REQUIRED_TOOLS, probe_example_retrieval_repo
 from pathlib import Path
 
 
@@ -17,7 +17,7 @@ def test_configured_connected_tools_and_serving_addon_are_required(tmp_path: Pat
     def open(request,timeout):
         msg=json.loads(request.data);calls.append(msg['method'])
         if msg['method']=='tools/list':return Response({'result':{'tools':[{'name':n} for n in REQUIRED_TOOLS]}})
-        if msg['method']=='tools/call':return Response({'result':{'structuredContent':{'engine_queryable':True,'source_root_path':'serve/addons/example-retrieval-repo-ue-addon/pinned/data'}}})
+        if msg['method']=='tools/call':return Response({'result':{'structuredContent':{'engine_queryable':True,'source_root_path':'serve/addons/'+_ADDON+'/pinned/data'}}})
         return Response({'result':{}})
     assert probe_example_retrieval_repo(config_path=config,opener=open)['ready']
     assert calls==['initialize','notifications/initialized','tools/list','tools/call']
@@ -71,7 +71,7 @@ def test_safe_stage_and_tool_evidence_never_reflect_credentials_or_claim_retriev
         return Response({'result': {'tools': [{'name': 'engine_domain_status'}]}} if message['method'] == 'tools/list' else {'result': {}})
     missing = probe_example_retrieval_repo(config_path=config, opener=missing_tools)
     assert missing['reason'] == 'required_tools_missing' and missing['stage'] == 'tools/list'
-    assert missing['route'] == {'server': 'example-retrieval-repo', 'configured': True, 'transport': 'http'}
+    assert missing['route'] == {'server': "project-rag", 'configured': True, 'transport': 'http'}
     assert missing['tools'] == ['engine_domain_status']
     assert missing['missing_tools'] == sorted(REQUIRED_TOOLS - {'engine_domain_status'})
     def timeout(*args, **kwargs):
@@ -87,7 +87,7 @@ def test_safe_stage_and_tool_evidence_never_reflect_credentials_or_claim_retriev
             return Response({'result': {'tools': [{'name': name} for name in REQUIRED_TOOLS]}})
         if message['method'] == 'tools/call':
             return Response({'result': {'structuredContent': {'engine_queryable': True,
-                'source_root_path': 'https://alice:route-secret@example.invalid/example-retrieval-repo-ue-addon?token=query-secret'}}})
+                'source_root_path': 'https://alice:route-secret@example.invalid/' + _ADDON + '?token=query-secret'}}})
         return Response({'result': {}})
     hint = probe_example_retrieval_repo(config_path=config, opener=serving)
     assert hint['ready'] is True and hint['source_root'] == '(redacted source locator)'

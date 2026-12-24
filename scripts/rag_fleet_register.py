@@ -57,20 +57,64 @@ def _run(argv: list[str], log, cwd: str | None = None) -> int:
         return 127
 
 
-def detect_kind(interpreter: str, rag_root: str, root: str) -> str:
-    """example-retrieval-repo's own kind detection for `root`; `index --non-interactive` refuses any other."""
-    probe = (
-        "import sys;from pathlib import Path;"
-        "from example_retrieval_repo_core.project_type import detect;print(detect(Path(sys.argv[1])))"
+_KIND_MARK = "KIND="
+
+
+def kind_probe_source(module_prefix: str) -> str:
+    """The host's own detect-and-cross-check, as `index --non-interactive` runs it.
+
+    trap: the host detects AFTER addon discovery; a bare `detect()` answers `python` for a repo an
+    addon's detector calls `unreal`, and the host then refuses the `--kind` it was handed.
+    """
+    return (
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"from {module_prefix}_core.project_type import PROJECT_TYPES, detect\n"
+        "try:\n"
+        f"    from {module_prefix}_core.addon_discovery import discover_addons\n"
+        f"    from {module_prefix}_mcp.graph.schema import SCHEMA_VERSION\n"
+        "    discover_addons(project_root=sys.argv[1], graph_schema_version=SCHEMA_VERSION)\n"
+        "except Exception as exc:\n"
+        "    print(f'addon discovery failed: {exc!r}', file=sys.stderr)\n"
+        "kind = detect(Path(sys.argv[1]))\n"
+        f"print('{_KIND_MARK}' + (kind if kind in PROJECT_TYPES else ''))\n"
     )
+
+
+def parse_kind(stdout: str) -> str | None:
+    """The kind on the probe's marker line; None when it printed none."""
+    for line in reversed(stdout.splitlines()):
+        if line.startswith(_KIND_MARK):
+            return line[len(_KIND_MARK):].strip() or None
+    return None
+
+
+def kind_mode_args(kind: str | None) -> list[str]:
+    """How `index` is told the kind. An undetected kind is never guessed: the host then detects it itself.
+
+    invariant: never `--kind-force` — the host persists a forced kind as an operator assertion.
+    """
+    return ["--kind", kind, "--non-interactive"] if kind else ["--strict"]
+
+
+def detect_kind(interpreter: str, rag_root: str, root: str, module_prefix: str, log=None) -> str | None:
+    """The kind the host detects for `root`; None when the probe cannot say."""
     try:
         out = subprocess.run(
-            [interpreter, "-c", probe, root], cwd=rag_root, capture_output=True, text=True,
-            timeout=PROBE_TIMEOUT_S, **_NO_CONSOLE,
+            [interpreter, "-c", kind_probe_source(module_prefix), root], cwd=rag_root,
+            capture_output=True, text=True, timeout=PROBE_TIMEOUT_S, **_NO_CONSOLE,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return "generic"
-    return out.stdout.strip() or "generic" if out.returncode == 0 else "generic"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        failure = repr(exc)
+    else:
+        kind = parse_kind(out.stdout) if out.returncode == 0 else None
+        if kind is not None:
+            return kind
+        failure = out.stderr.strip()[-500:]
+    if log is not None:
+        log.write(f"detect_kind failed for {root}: {failure}\n".encode())
+        log.flush()
+    return None
 
 
 def run(plan: dict) -> dict:
@@ -100,7 +144,8 @@ def run(plan: dict) -> dict:
             write_status(status, status_path)
             argv = list(plan["index_argv"][slug])
             if plan.get("index_needs_kind"):
-                argv += ["--kind", detect_kind(plan["interpreter"], plan["rag_root"], entry["root"])]
+                kind = detect_kind(plan["interpreter"], plan["rag_root"], entry["root"], plan["module_prefix"], log)
+                argv = [arg for arg in argv if arg != "--non-interactive"] + kind_mode_args(kind)
             rc = _run(argv, log)
             entry.update(state="ready" if rc == 0 else "failed", rc=rc,
                          elapsed_s=round(time.monotonic() - started, 1))

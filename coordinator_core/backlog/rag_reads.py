@@ -22,7 +22,8 @@ from coordinator_core.backlog.record_schema import FlaggedChange
 
 __all__ = ["RagRead", "READ_CONTRACT_MODULE", "changelog_resolve", "doc_outline"]
 
-READ_CONTRACT_MODULE = "example_retrieval_repo_core.read_contract"
+# trap: built from the quoted slug the publish scrub keeps; spelled whole, the published copy names nothing a box resolves.
+READ_CONTRACT_MODULE = "project_rag" + "_core.read_contract"
 
 Loader = Callable[[], Any]
 

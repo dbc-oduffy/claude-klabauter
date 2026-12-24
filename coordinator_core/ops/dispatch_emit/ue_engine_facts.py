@@ -24,7 +24,7 @@ CLAUSE_STALE_LINE = (
 )
 CLAUSE_ENUMERATION_LINE = (
     'For "what exists" use project_engine_list_modules or the listing tools, not semantic search; '
-    "example_retrieval_repo_instructions() maps the rest."
+    + "project_rag" + "_instructions() maps the rest."  # trap: see _ADDON_MODULE's import below
 )
 # A failed search bootstrap is a degraded leg, never a halted one: the stale line above makes the
 # search a first call, and an agent reading it as mandatory aborts the review when the index is
@@ -45,9 +45,11 @@ def ue_engine_facts_clause(repo_root: str) -> str:
             return ""
         if importlib.util.find_spec(_ADDON_MODULE) is None:
             return ""
-        from example_retrieval_repo_ue_addon.tooling_opt_in import ue_tooling_enabled
+        # trap: imported by the name the scrub keeps (`_ADDON_MODULE`); a literal import
+        # statement is rewritten on publish into a module no box has.
+        opt_in = importlib.import_module(_ADDON_MODULE + ".tooling_opt_in")
 
-        return CLAUSE if ue_tooling_enabled(Path(repo_root)) else ""
+        return CLAUSE if opt_in.ue_tooling_enabled(Path(repo_root)) else ""
     except Exception:
         _LOG.debug("ue engine-facts detection failed; treating as not served", exc_info=True)
         return ""

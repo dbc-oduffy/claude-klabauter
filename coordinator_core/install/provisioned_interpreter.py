@@ -21,7 +21,8 @@ WRITE_SURFACE = WriteSurfaceDeclaration(
 )
 
 _READER_REL = Path("project_rag_scripts") / "lib" / "read_claude_pin.py"
-_INSTALLER_REL = Path("project_rag_scripts") / "install_example_retrieval_repo_plugin.py"
+# trap: built from the quoted slug the publish scrub keeps; spelled whole, the published copy names nothing a box resolves.
+_INSTALLER_REL = Path("project_rag_scripts") / ("install_" + "project_rag" + "_plugin.py")
 _CLAUDE_KLABAUTER_ROOT = Path(__file__).resolve().parents[2]
 
 

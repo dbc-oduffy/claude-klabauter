@@ -65,8 +65,8 @@ _BOOTSTRAP_KEYS = (
     "example-game-repo@example-game-workbench-repo",
     "game-dev@example-game-workbench-repo",
     "game-dev@coordinator-claude",
-    "example-retrieval-repo@example-retrieval-repo",
-    "example-retrieval-repo-ue-addon@example-retrieval-repo-ue-addon",
+    "project-rag" + "@" + "project-rag",
+    "project-rag" + "-ue-addon@" + "project-rag" + "-ue-addon",
 )
 
 

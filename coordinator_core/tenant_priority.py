@@ -13,7 +13,8 @@ import sys
 
 PRIME_TENANT_KEY = "example_retrieval_repo_prime_tenant"
 PRIME_TENANT_NICE = 15
-SERVE_LINEAGE_MARKERS = ("run_daemon_supervisor.py", "example_retrieval_repo_server.py")
+# trap: built from the quoted slug the publish scrub keeps; spelled whole, the published copy names nothing a box resolves.
+SERVE_LINEAGE_MARKERS = ("run_daemon_supervisor.py", "project_rag" + "_server.py")
 
 _PRIO_DARWIN_PROCESS = 4
 _PRIO_DARWIN_BG = 0x1000

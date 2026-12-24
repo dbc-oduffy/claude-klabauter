@@ -177,10 +177,14 @@ def _resolve_registry_key(key: str) -> tuple[str | None, str | None]:
     return value, None
 
 
+# trap: built from the quoted slug the publish scrub keeps; spelled whole, the published copy names nothing a box resolves.
+_CLI_NAME = "project-rag" + "-cli"
+
+
 def _installed_cli() -> Path | None:
-    """The installed `example-retrieval-repo-cli`: PATH first, then the Scripts dirs of the running
+    """The installed `_CLI_NAME` console script: PATH first, then the Scripts dirs of the running
     interpreter, the console interpreter and the user scheme. None when none holds it."""
-    found = shutil.which("example-retrieval-repo-cli")
+    found = shutil.which(_CLI_NAME)
     if found:
         return Path(found)
     dirs: list[str] = []
@@ -190,7 +194,7 @@ def _installed_cli() -> Path | None:
         base = Path(interp).parent
         dirs.extend((str(base / "Scripts"), str(base)))
     for d in dict.fromkeys(dirs):
-        found = shutil.which("example-retrieval-repo-cli", path=d)
+        found = shutil.which(_CLI_NAME, path=d)
         if found:
             return Path(found)
     return None
