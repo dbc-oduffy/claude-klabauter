@@ -2,20 +2,20 @@
 """Make example-retrieval-repo ready for a cloud session's work-target repos, and say whether it is.
 
 Usage:
-    rag_work_target_index.py [KEYS]   # index; KEYS = "repos.a" or "repos.a,repos.b"
+    rag_work_target_index.py [KEYS] [--may-build KEYS]
+                                      # pull; KEYS = "repos.a" or "repos.a,repos.b"
     rag_work_target_index.py --status # print the readiness file; exit 0 only when ready
 
 KEYS defaults to the session focus variable (`cloud_setup.SESSION_FOCUS_ENV`), which is
 read here because a session runs this with its own environment. Each key resolves to a
 mounted checkout by the fleet `repos.<name>` convention.
 
-Per target: register the root with example-retrieval-repo, land the repo's published index bundle,
-and run the structural (Layer 1) pass only when no bundle lands. Boot's own bundle pull
-runs before the egress proxy authenticates GitHub (private repos answer 403/404 there),
-so this post-boot pull is the one that normally succeeds.
-Both verbs sit behind example-retrieval-repo's `write` profile, which a cloud boot does not install,
-so the profile is installed first when absent. That is bulk transfer: `cloud_setup.py`
-only ever starts this script detached.
+Per target: pull the repo's published index and register the root, with the packages the read
+profile already has. A failed pull is retried, then reported as failed; it is never answered
+with a local build. Only a repo that publishes no index at all, and that `--may-build` names
+(default: every key given), gets the structural (Layer 1) pass, which first installs
+example-retrieval-repo's `write` profile. That is bulk transfer: `cloud_setup.py` only ever
+starts this script detached.
 
 Cloud-only: refuses to run off a cloud host, so a local install is never touched.
 """
@@ -74,7 +74,7 @@ def write_status(status: dict, path: Path | None = None) -> None:
     states = {t.get("state") for t in targets.values()}
     if not targets:
         status["verdict"] = "no_targets"
-    elif states == {"ready"}:
+    elif states <= {"ready", cloud_setup.INDEX_NOT_PUBLISHED}:
         status["verdict"] = "ready"
     elif states & {"queued", "indexing"} or status.get("phase") == "write_profile":
         status["verdict"] = "indexing"
@@ -116,33 +116,37 @@ def _run(argv: list[str], log) -> int:
         return _TIMEOUT_RC
 
 
-#: Attempts at the post-boot bundle pull, and the wait between them: GitHub auth at the
+def _run_captured(argv: list[str], log) -> tuple[int, str]:
+    """`_run`, also returning what the command wrote to `log`."""
+    log.flush()
+    start = os.path.getsize(log.name)
+    rc = _run(argv, log)
+    with open(log.name, "rb") as written:
+        written.seek(start)
+        return rc, written.read().decode("utf-8", "replace")
+
+
+#: Attempts at the post-boot pull, and the wait between them: GitHub auth at the
 #: egress proxy can still be arriving when this worker starts.
 BUNDLE_PULL_ATTEMPTS = 3
 BUNDLE_PULL_RETRY_S = 30.0
-#: `pull-repo-bundle` exit code meaning no verifiable generation exists — not retried.
-_PULL_NO_BUNDLE = 3
 
 
-def pull_bundle(cli: str, root: str, log, *, sleep=time.sleep) -> int:
-    """Land `root`'s published index bundle; 0 when an index is in place after it.
-
-    Retries only a generic failure (exit 1: network/auth), never a precondition refusal
-    or an absent bundle.
-    """
+def pull_index(cli: str, root: str, log, *, sleep=time.sleep) -> dict:
+    """Land `root`'s published index; the last attempt's `cloud_setup.pull_outcome`."""
     owner_repo = cloud_setup._github_owner_repo(Path(root))
     if not owner_repo:
-        return _PULL_NO_BUNDLE
-    argv = [sys.executable, cli, "pull-repo-bundle", "--project-root", root,
-            "--repo", owner_repo, "--no-scratch"]
-    rc = 1
+        return {"state": cloud_setup.INDEX_NOT_PUBLISHED, "reason": "the checkout has no GitHub origin"}
+    argv = cloud_setup.pull_index_argv(cli, root, owner_repo)
+    outcome: dict = {}
     for attempt in range(BUNDLE_PULL_ATTEMPTS):
         if attempt:
             sleep(BUNDLE_PULL_RETRY_S)
-        rc = _run(argv, log)
-        if rc != 1:
+        rc, output = _run_captured(argv, log)
+        outcome = cloud_setup.pull_outcome(rc, output)
+        if outcome["state"] != cloud_setup.INDEX_FAILED:
             break
-    return rc
+    return outcome
 
 
 def _write_profile_missing() -> bool:
@@ -163,7 +167,8 @@ def _log_probe_failure(msg: str) -> None:
 
 def detect_kind(rag_root: str, root: str) -> str:
     """example-retrieval-repo's own kind detection for `root`; `index --non-interactive` refuses any other."""
-    probe = "import sys;from pathlib import Path;from example_retrieval_repo_core.project_type import detect;print(detect(Path(sys.argv[1])))"
+    module = f"{cloud_setup.RETRIEVAL_MODULE_PREFIX}_core.project_type"
+    probe = f"import sys;from pathlib import Path;from {module} import detect;print(detect(Path(sys.argv[1])))"
     try:
         out = subprocess.run([sys.executable, "-c", probe, root], cwd=rag_root, capture_output=True, text=True, timeout=PROBE_TIMEOUT_S)  # popup-intentional-last-resort: cloud-only script
     except subprocess.TimeoutExpired:
@@ -175,46 +180,74 @@ def detect_kind(rag_root: str, root: str) -> str:
     return out.stdout.strip()
 
 
-def run(keys: list[str], rag_root: str, known: dict[str, str] | None = None) -> dict:
-    roots = resolve_roots(keys, known)
-    status = initial_status(roots, rag_root)
+def write_profile_argv(rag_root: str) -> list[str]:
+    # external-constraint: `--use-pep517`: an sdist without pyproject.toml otherwise builds through
+    # `setup.py bdist_wheel` against the distro setuptools, which fails (`install_layout`).
+    constraints = Path(rag_root) / f"{cloud_setup.RETRIEVAL_MODULE_PREFIX}_scripts" / "constraints.txt"
+    return [sys.executable, "-m", "pip", "install", "-q", "--use-pep517", "-e", f"{rag_root}[write]",
+            "-c", str(constraints), "--extra-index-url", "https://download.pytorch.org/whl/cpu"]
+
+
+def _ensure_write_profile(rag_root: str, status: dict, log) -> bool:
+    """Install the write profile once per run, if absent; whether a local build can go ahead."""
+    if "write_profile" not in status:
+        if not _write_profile_missing():
+            return True
+        status["phase"] = "write_profile"
+        write_status(status)
+        started = time.monotonic()
+        rc = _run(write_profile_argv(rag_root), log)
+        status["write_profile"] = {"rc": rc, "elapsed_s": round(time.monotonic() - started, 1)}
+        status["phase"] = "index"
+    return status["write_profile"]["rc"] == 0
+
+
+def _build_locally(cli: str, rag_root: str, entry: dict, status: dict, log) -> None:
+    if not _ensure_write_profile(rag_root, status, log):
+        entry.update(state="failed", reason="no published index, and the write profile install failed; see log")
+        return
+    entry["kind"] = detect_kind(rag_root, entry["root"])
+    rc = _run([sys.executable, cli, "index", "--project-root", entry["root"], "--kind", entry["kind"],
+               "--require-uproject", "false", "--non-interactive", f"--producers={LITE_PRODUCERS}"], log)
+    entry.update(state="ready" if rc == 0 else "failed", rc=rc, source="scratch")
+    if rc != 0:
+        entry["reason"] = f"no published index, and the local build exited {rc}; see log"
+
+
+def run(keys: list[str], rag_root: str, known: dict[str, str] | None = None,
+        may_build: list[str] | None = None) -> dict:
+    """Finish `keys`, keeping what the readiness file already says about every other repo."""
+    may_build = keys if may_build is None else may_build
+    status = initial_status(resolve_roots(keys, known), rag_root)
+    others = ((read_status() or {}).get("targets") or {}).items()
+    status["targets"].update({key: entry for key, entry in others if key not in status["targets"]})
     status["pid"] = os.getpid()
+    status["phase"] = "index"
     write_status(status)
     cli = str(Path(rag_root) / f"{cloud_setup.RETRIEVAL_MODULE_PREFIX}_cli.py")
     with open(LOG_PATH, "ab") as log:
-        if _write_profile_missing():
-            status["phase"] = "write_profile"
-            write_status(status)
-            started = time.monotonic()
-            rc = _run(
-                [sys.executable, "-m", "pip", "install", "-q", "-e", f"{rag_root}[write]",
-                 "-c", str(Path(rag_root) / "project_rag_scripts" / "constraints.txt"),
-                 "--extra-index-url", "https://download.pytorch.org/whl/cpu"],
-                log,
-            )
-            status["write_profile"] = {"rc": rc, "elapsed_s": round(time.monotonic() - started, 1)}
-        status["phase"] = "index"
-        for key, entry in status["targets"].items():
+        for key in keys:
+            entry = status["targets"][key]
             if entry["state"] != "queued":
-                continue
-            if status.get("write_profile", {}).get("rc", 0) != 0:
-                entry["state"] = "failed"
-                entry["reason"] = "write profile install failed; see log"
                 continue
             entry["state"] = "indexing"
             write_status(status)
             started = time.monotonic()
-            entry["kind"] = detect_kind(rag_root, entry["root"])
-            base = [sys.executable, cli, "index", "--project-root", entry["root"], "--kind", entry["kind"]]
-            rc = _run([*base, "--register-only"], log)
-            if rc == 0 and pull_bundle(cli, entry["root"], log) == 0:
-                entry["source"] = "bundle"
-            elif rc == 0:
-                entry["source"] = "scratch"
-                rc = _run([*base, "--require-uproject", "false", "--non-interactive",
-                           f"--producers={LITE_PRODUCERS}"], log)
-            entry.update(state="ready" if rc == 0 else "failed", rc=rc,
-                         elapsed_s=round(time.monotonic() - started, 1))
+            outcome = pull_index(cli, entry["root"], log)
+            if outcome["state"] == cloud_setup.INDEX_NOT_PUBLISHED and key in may_build:
+                rc = _run(cloud_setup.register_index_argv(cli, entry["root"]), log)
+                if rc == 0:
+                    _build_locally(cli, rag_root, entry, status, log)
+                else:
+                    entry.update(state="failed", reason=f"registering the root exited {rc}; see log")
+            else:
+                entry.update(outcome)
+                if outcome["state"] == cloud_setup.INDEX_READY:
+                    entry["source"] = "bundle"
+                    rc = _run(cloud_setup.register_index_argv(cli, entry["root"]), log)
+                    if rc != 0:
+                        entry.update(state="failed", reason=f"the index landed but registering the root exited {rc}; see log")
+            entry["elapsed_s"] = round(time.monotonic() - started, 1)
             write_status(status)
         status["phase"] = "done"
         write_status(status)
@@ -230,12 +263,17 @@ def main(argv: list[str]) -> int:
     if not ok:
         print(f"[rag_work_target_index] refusing: {reason}")
         return 2
+    may_build = None
+    if "--may-build" in argv:
+        at = argv.index("--may-build")
+        may_build = parse_targets(argv[at + 1] if at + 1 < len(argv) else "")
+        argv = argv[:at] + argv[at + 2:]
     keys = parse_targets(argv[0] if argv else os.environ.get(cloud_setup.SESSION_FOCUS_ENV))
     rag_root = cloud_setup.locate_existing_checkout(cloud_setup.RETRIEVAL_REPO_SLUG)
     if not keys or rag_root is None:
         print("[rag_work_target_index] nothing to do: no target keys, or no example-retrieval-repo checkout")
         return 2
-    status = run(keys, str(rag_root))
+    status = run(keys, str(rag_root), may_build=may_build)
     print(json.dumps(status, indent=2))
     return 0 if status["verdict"] == "ready" else 1
 

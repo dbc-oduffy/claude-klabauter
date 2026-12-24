@@ -3212,7 +3212,8 @@ def run_declared_cloud_preboots(report: Report) -> None:
     its combined output in a named log and the step raises at the end.
     """
     roots: dict[str, Path] = {}
-    for path in [*mounted_sibling_checkouts().values(), *map(Path, report.rag_roots.values())]:
+    located = [Path(root) for root in report.rag_roots.values() if root]
+    for path in [*mounted_sibling_checkouts().values(), *located]:
         if path.is_dir():
             roots.setdefault(str(path.resolve()), path)
     results: list[dict] = []
@@ -3343,10 +3344,100 @@ def _github_owner_repo(checkout: Path) -> str | None:
     return f"{match.group(1)}/{match.group(2)}"
 
 
-#: Wall-clock ceiling for one `pull-repo-bundle` invocation. A network
-#: transfer (module docstring's "Scope: engine ops, not bulk transfer"), so
-#: this is sized for a large index bundle over a slow link, not the 500ms bar.
+#: Wall-clock ceiling for one `pull-repo-bundle` invocation after boot.
 RAG_BUNDLE_PULL_TIMEOUT_S = 600
+#: Ceiling for ALL pre-launch pulls together: they share the platform's setup-script budget
+#: with the install, and what does not land here is pulled again by the readiness worker.
+RAG_BUNDLE_BOOT_BUDGET_S = 150
+#: trap: the read profile cannot query vectors, and they are most of a bundle's bytes.
+RAG_BUNDLE_LAYERS = "structural,graph,scip,nav"
+
+INDEX_READY = "ready"
+#: The repo was readable and publishes no index. The only state a local build may answer.
+INDEX_NOT_PUBLISHED = "no_published_index"
+INDEX_FAILED = "failed"
+#: `land.verdict` values after which an index stands under the root.
+_INDEX_IN_PLACE = frozenset(
+    {"landed", "local_index_present", "local_index_newer", "local_index_diverged", "vectors_filled"}
+)
+
+
+def pull_index_argv(cli: "str | Path", root: str, owner_repo: str, *, replace: bool = False) -> list[str]:
+    return [
+        sys.executable, str(cli), "pull-repo-bundle", "--project-root", root, "--repo", owner_repo,
+        "--layers", RAG_BUNDLE_LAYERS, "--no-roll-forward", "--json", *(["--replace"] if replace else []),
+    ]
+
+
+def register_index_argv(cli: "str | Path", root: str) -> list[str]:
+    """invariant: a landed index answers no query until its root is registered."""
+    return [sys.executable, str(cli), "index", "--project-root", root, "--register-only"]
+
+
+def pull_outcome(returncode: int, output: str) -> dict:
+    """What one `pull-repo-bundle --json` run did: `state`, plus `commit` or `reason`.
+
+    trap: exit 3 covers "nothing is published", "the repo could not be read" and "a published
+    index did not land". Only the report's `recovery_action` tells them apart.
+    """
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    land = None
+    for line in reversed(lines):
+        if line.startswith("{"):
+            try:
+                land = json.loads(line).get("land")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(land, dict):
+                break
+            land = None
+    if land is None:
+        return {"state": INDEX_FAILED, "reason": f"exit {returncode}: {(lines or ['no output'])[-1][:400]}"}
+    why = "; ".join(str(detail) for _sha, detail in land.get("reasons") or [])[:600]
+    if land.get("verdict") in _INDEX_IN_PLACE and returncode in (0, 2):
+        done = {"state": INDEX_READY, "verdict": land["verdict"], "commit": land.get("commit_sha")}
+        return {**done, "note": why} if why else done
+    state = INDEX_NOT_PUBLISHED if land.get("recovery_action") == "publish_index" else INDEX_FAILED
+    return {"state": state, "reason": why or f"exit {returncode}: verdict {land.get('verdict')}"}
+
+
+def _run_retrieval_cli(argv: list[str], timeout: float) -> "subprocess.CompletedProcess":
+    return subprocess.run(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def land_published_index(cli: Path, checkout: Path, owner_repo: str, timeout: float) -> dict:
+    """Pull `checkout`'s published index and register the root, so the daemon answers for it.
+
+    `--replace`: before launch the store holds nothing but what the installer's own daemon
+    boot left, and that must not read as an index worth keeping.
+    """
+    started = time.monotonic()
+    try:
+        pulled = _run_retrieval_cli(pull_index_argv(cli, str(checkout), owner_repo, replace=True), timeout)
+        outcome = pull_outcome(pulled.returncode, pulled.stdout)
+        if outcome["state"] == INDEX_READY:
+            registered = _run_retrieval_cli(register_index_argv(cli, str(checkout)), timeout)
+            if registered.returncode != 0:
+                outcome = {
+                    "state": INDEX_FAILED,
+                    "reason": f"the index landed but registering the root exited {registered.returncode}: "
+                    f"{_output_tail(registered.stdout)[-400:]}",
+                }
+    except subprocess.TimeoutExpired:
+        outcome = {"state": INDEX_FAILED, "reason": f"did not finish in {timeout:.0f}s"}
+    except OSError as exc:
+        outcome = {"state": INDEX_FAILED, "reason": f"{type(exc).__name__}: {exc}"}
+    outcome["root"] = str(checkout)
+    outcome["elapsed_s"] = round(time.monotonic() - started, 1)
+    return outcome
 
 
 def land_example_retrieval_repo_repo_bundle(report: Report) -> None:
@@ -3362,10 +3453,14 @@ def land_example_retrieval_repo_repo_bundle(report: Report) -> None:
     and before `arm_retrieval_connect_helper` bakes in the daemon-start argv.
     Ordering pinned by `scripts/tests/test_cloud_setup_step_order.py`.
 
-    Advisory, never fatal: a failed pull leaves the daemon to build its own
-    index from scratch post-boot (slower, not broken), and this step's own
-    docstring's caller (the memo) says so explicitly. Each repo's verdict is
-    recorded individually; one failure does not stop the loop or fail the step.
+    One failure does not stop the loop. Each repo's outcome is recorded
+    individually (`pull_outcome`), and the step raises at the end naming every
+    repo whose published index did not land. A repo that publishes none is
+    recorded as that and fails nothing. `rag_work_target_index.py` retries after
+    boot; it never answers a failed pull with a local build.
+
+    invariant: gated on the installer having run to an end, not on its verdict.
+    The pull needs the installed packages, not a healthy daemon.
 
     Also sets `PROJECT_RAG_FOCUS_REPO` in the settings.json env block this
     script writes for the session — to the `repos.*` MACHINE-LOCAL KEY naming
@@ -3384,8 +3479,9 @@ def land_example_retrieval_repo_repo_bundle(report: Report) -> None:
         return
     rag_root = report.rag_roots.get(RETRIEVAL_REPO_SLUG)
     install = report.rag_install
-    if not rag_root or install is None or install.get("exit_code") != 0:
-        print("[cloud_setup] repo bundle pull: skipped — retrieval install did not succeed.")
+    if not rag_root or install is None or install.get("exit_code") is None:
+        report.rag_bundle_pull = {"skipped": "the retrieval install did not run to an end"}
+        print("[cloud_setup] repo bundle pull: skipped — retrieval install did not run to an end.")
         return
     cli = Path(rag_root) / f"{RETRIEVAL_MODULE_PREFIX}_cli.py"
     if not cli.is_file():
@@ -3393,40 +3489,26 @@ def land_example_retrieval_repo_repo_bundle(report: Report) -> None:
         print(f"[cloud_setup] repo bundle pull: skipped — {cli} not found.")
         return
 
-    verdicts: dict[str, str] = {}
+    outcomes: dict[str, dict] = {}
+    deadline = time.monotonic() + RAG_BUNDLE_BOOT_BUDGET_S
     for checkout, owner_repo in _mounted_github_checkouts(report):
-        argv = [
-            sys.executable,
-            str(cli),
-            "pull-repo-bundle",
-            "--project-root",
-            str(checkout),
-            "--repo",
-            owner_repo,
-            "--replace",
-            "--no-roll-forward",
-        ]
-        try:
-            result = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=RAG_BUNDLE_PULL_TIMEOUT_S,
-                stdin=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception as e:  # noqa: BLE001 - advisory; recorded, never raised
-            verdicts[owner_repo] = f"error: {type(e).__name__}: {e}"
-            continue
-        tail = (result.stdout or "").strip().splitlines()[-1:] or [""]
-        detail = tail[0]
-        if result.returncode == 0:
-            verdicts[owner_repo] = f"ok: {detail}"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            outcomes[owner_repo] = {
+                "state": INDEX_FAILED, "root": str(checkout),
+                "reason": f"not tried: the {RAG_BUNDLE_BOOT_BUDGET_S}s pre-launch budget was spent",
+            }
         else:
-            verdicts[owner_repo] = f"failed (exit {result.returncode}): {detail or result.stderr.strip()}"
-        _safe_print(f"[cloud_setup] repo bundle pull {owner_repo}: {verdicts[owner_repo]}")
-    report.rag_bundle_pull = verdicts or {"skipped": "no mounted checkout has a GitHub origin"}
+            outcomes[owner_repo] = land_published_index(cli, checkout, owner_repo, remaining)
+        _safe_print(f"[cloud_setup] published index {owner_repo}: {outcomes[owner_repo]}")
+    report.rag_bundle_pull = outcomes or {"skipped": "no mounted checkout has a GitHub origin"}
+    _write_session_focus(report)
+    failed = [f"{name} ({o['reason']})" for name, o in outcomes.items() if o["state"] == INDEX_FAILED]
+    if failed:
+        raise RuntimeError("published index not landed before launch: " + "; ".join(failed))
 
+
+def _write_session_focus(report: Report) -> None:
     preset = (os.environ.get(SESSION_FOCUS_ENV) or "").strip()
     if preset:
         # A launcher-declared focus (possibly a comma-separated list) is the
@@ -3465,16 +3547,17 @@ def work_target_script(report: Report) -> Path | None:
 
 
 def start_work_target_indexing(report: Report) -> None:
-    """Start `rag_work_target_index.py` detached for the session's work targets.
+    """Start `rag_work_target_index.py` detached for what boot did not finish.
 
-    Targets are `SESSION_FOCUS_ENV` when this process has it (one key or a comma
-    list), else the focus key `land_example_retrieval_repo_repo_bundle` wrote. The worker
-    installs example-retrieval-repo's write profile and indexes — bulk transfer, so it never
-    holds boot. The initial readiness file is written here, synchronously, so a
-    session that reads it before the worker's first write still finds a verdict.
+    Targets are the work targets (`SESSION_FOCUS_ENV`, else the focus key
+    `land_example_retrieval_repo_repo_bundle` wrote) plus every other mounted repo
+    with a boot outcome. Only a repo still owed something reaches the worker: a
+    failed pull, or a work target that publishes no index. The readiness file is
+    written here, synchronously and for every repo, so a session that reads it
+    before the worker's first write still finds a verdict.
     """
-    if retrieval_half_skipped(report) or not report.rag_install or report.rag_install.get("exit_code") != 0:
-        report.rag_work_targets = {"skipped": "retrieval install did not succeed"}
+    if retrieval_half_skipped(report) or not report.rag_install or report.rag_install.get("exit_code") is None:
+        report.rag_work_targets = {"skipped": "retrieval install did not run to an end"}
         return
     script = work_target_script(report)
     if script is None:
@@ -3490,17 +3573,33 @@ def start_work_target_indexing(report: Report) -> None:
         return
 
     raw = os.environ.get(SESSION_FOCUS_ENV) or (report.session_focus_env or {}).get(SESSION_FOCUS_ENV)
-    keys = worker.parse_targets(raw)
-    if not keys:
+    focus = worker.parse_targets(raw)
+    known = {k: v for k, v in report.machine_local_keys.items() if isinstance(v, str)}
+    landed = {
+        _focus_repo_machine_local_key(outcome["root"], report) or sibling_repo_key(Path(outcome["root"]).name): outcome
+        for outcome in (report.rag_bundle_pull or {}).values()
+        if isinstance(outcome, dict)
+    }
+    every = [*focus, *(key for key in landed if key not in focus)]
+    if not every:
         report.rag_work_targets = {"skipped": f"no work target: {SESSION_FOCUS_ENV} unset"}
         return
     rag_root = report.rag_roots.get(RETRIEVAL_REPO_SLUG)
-    known = {k: v for k, v in report.machine_local_keys.items() if isinstance(v, str)}
-    worker.write_status(worker.initial_status(worker.resolve_roots(keys, known), rag_root))
+    status = worker.initial_status(worker.resolve_roots(every, known), rag_root)
+    for key, outcome in landed.items():
+        settled = outcome["state"] == INDEX_READY or (outcome["state"] == INDEX_NOT_PUBLISHED and key not in focus)
+        if settled:
+            status["targets"][key].update(outcome)
+    worker.write_status(status)
+    keys = [key for key in every if status["targets"][key]["state"] == "queued"]
+    if not keys:
+        report.rag_work_targets = {"targets": every, "status_file": str(worker.STATUS_PATH), "worker": "not needed"}
+        return
     worker.LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(worker.LOG_PATH, "ab") as log:
         proc = subprocess.Popen(  # popup-intentional-last-resort: Linux-only cloud bootstrap
-            [sys.executable, str(Path(worker.__file__).resolve()), ",".join(keys)],
+            [sys.executable, str(Path(worker.__file__).resolve()), ",".join(keys),
+             "--may-build", ",".join(key for key in keys if key in focus)],
             stdout=log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -4911,7 +5010,6 @@ def main(argv: "list[str] | None" = None) -> int:
     # registered `repos.*` keys, so running it earlier heals nothing.
     run_step("install git hooks fleet", lambda: install_hooks_fleet(report), report)
     run_step("install test deps", lambda: install_test_deps(report), report)
-    run_step("deepen shallow checkouts", lambda: deepen_shallow_checkouts(report), report)
     run_step("start http hook forwarder", lambda: start_hook_forwarder(report), report)
     run_step(
         "register publish mirror keys",
@@ -4931,6 +5029,9 @@ def main(argv: "list[str] | None" = None) -> int:
         lambda: land_example_retrieval_repo_repo_bundle(report),
         report,
     )
+    # AFTER the bundle pull: both take a shallow clone's `shallow.lock`, and this one holds it
+    # for minutes on a large history.
+    run_step("deepen shallow checkouts", lambda: deepen_shallow_checkouts(report), report)
     # AFTER the bundle pull: it reads the focus key that step writes.
     run_step(
         "start work-target indexing",
