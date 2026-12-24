@@ -6,14 +6,15 @@ Usage:
                                       # pull; KEYS = "repos.a" or "repos.a,repos.b"
     rag_work_target_index.py --status # print the readiness file; exit 0 only when ready
 
-KEYS defaults to the session focus variable (`cloud_setup.SESSION_FOCUS_ENV`), which is
-read here because a session runs this with its own environment. Each key resolves to a
+KEYS defaults to what `cloud_setup.py` could not finish (`unfinished_keys`), else to the
+session focus variable (`cloud_setup.SESSION_FOCUS_ENV`), read here because a session runs
+this with its own environment. Each key resolves to a
 mounted checkout by the fleet `repos.<name>` convention.
 
 Per target: pull the repo's published index and register the root, with the packages the read
 profile already has. A failed pull is retried, then reported as failed; it is never answered
 with a local build. Only a repo that publishes no index at all, and that `--may-build` names
-(default: every key given), gets the structural (Layer 1) pass, which first installs
+(default: every key given, or the session focus when none is), gets the structural (Layer 1) pass, which first installs
 example-retrieval-repo's `write` profile. That is bulk transfer: `cloud_setup.py` only ever
 starts this script detached.
 
@@ -65,6 +66,12 @@ def read_status(path: Path | None = None) -> dict | None:
         return json.loads((path or STATUS_PATH).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def unfinished_keys() -> list[str]:
+    """Every repo the readiness file records as failed: boot's pulls run without GitHub credentials."""
+    targets = (read_status() or {}).get("targets") or {}
+    return [key for key, entry in targets.items() if entry.get("state") == "failed"]
 
 
 def write_status(status: dict, path: Path | None = None) -> None:
@@ -126,8 +133,7 @@ def _run_captured(argv: list[str], log) -> tuple[int, str]:
         return rc, written.read().decode("utf-8", "replace")
 
 
-#: Attempts at the post-boot pull, and the wait between them: GitHub auth at the
-#: egress proxy can still be arriving when this worker starts.
+#: Attempts at the pull, and the wait between them.
 BUNDLE_PULL_ATTEMPTS = 3
 BUNDLE_PULL_RETRY_S = 30.0
 
@@ -268,7 +274,12 @@ def main(argv: list[str]) -> int:
         at = argv.index("--may-build")
         may_build = parse_targets(argv[at + 1] if at + 1 < len(argv) else "")
         argv = argv[:at] + argv[at + 2:]
-    keys = parse_targets(argv[0] if argv else os.environ.get(cloud_setup.SESSION_FOCUS_ENV))
+    if argv:
+        keys = parse_targets(argv[0])
+    else:
+        focus = parse_targets(os.environ.get(cloud_setup.SESSION_FOCUS_ENV))
+        keys = unfinished_keys() or focus
+        may_build = focus if may_build is None else may_build
     rag_root = cloud_setup.locate_existing_checkout(cloud_setup.RETRIEVAL_REPO_SLUG)
     if not keys or rag_root is None:
         print("[rag_work_target_index] nothing to do: no target keys, or no example-retrieval-repo checkout")

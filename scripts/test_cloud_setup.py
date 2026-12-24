@@ -741,10 +741,11 @@ def test_a_pull_with_no_report_is_a_failure_carrying_its_last_line(cloud_mod):
     assert outcome == {"state": "failed", "reason": "exit 2: error: --no-scratch is retired"}
 
 
-def test_the_worker_gets_only_what_boot_did_not_finish(cloud_mod, worker_mod, monkeypatch, tmp_path):
+def test_a_failed_pull_reads_not_ready_at_once_and_only_an_unpublished_target_reaches_the_worker(cloud_mod, worker_mod, monkeypatch, tmp_path):
     slug = cloud_mod.RETRIEVAL_REPO_SLUG
     report, _calls = _retrieval_box(
-        cloud_mod, monkeypatch, tmp_path, {slug: _LANDED, "plain": _NOTHING_PUBLISHED, "torn": _DID_NOT_LAND})
+        cloud_mod, monkeypatch, tmp_path, {slug: _LANDED, "plain": _NOTHING_PUBLISHED, "torn": _DID_NOT_LAND, "bare": _NOTHING_PUBLISHED})
+    monkeypatch.setenv(cloud_mod.SESSION_FOCUS_ENV, "repos.bare,repos.torn")
     with pytest.raises(RuntimeError):
         cloud_mod.land_example_retrieval_repo_repo_bundle(report)
     monkeypatch.setattr(cloud_mod, "work_target_script", lambda r: Path(worker_mod.__file__))
@@ -752,10 +753,26 @@ def test_the_worker_gets_only_what_boot_did_not_finish(cloud_mod, worker_mod, mo
     monkeypatch.setattr(cloud_mod.subprocess, "Popen", lambda argv, **kw: spawned.append(argv) or type("P", (), {"pid": 7})())
     cloud_mod.start_work_target_indexing(report)
     (argv,) = spawned
-    assert argv[-3:] == ["repos.torn", "--may-build", ""], "a repo that is not a work target is never built here"
+    assert argv[1:] == [worker_mod.__file__, "repos.bare"]
     targets = worker_mod.read_status()["targets"]
     assert {k: t["state"] for k, t in targets.items()} == {
-        cloud_mod.sibling_repo_key(slug): "ready", "repos.plain": "no_published_index", "repos.torn": "queued"}
+        cloud_mod.sibling_repo_key(slug): "ready", "repos.plain": "no_published_index", "repos.torn": "failed", "repos.bare": "queued"}
+    targets.pop("repos.bare")
+    worker_mod.write_status({"targets": targets})
+    assert worker_mod.read_status()["verdict"] == "not_ready"
+
+
+def test_a_session_run_with_no_arguments_lands_every_repo_boot_could_not(cloud_mod, worker_mod, monkeypatch, tmp_path):
+    worker_mod.write_status({"targets": {
+        "repos.done": {"root": "/d", "state": "ready"}, "repos.a": {"root": "/a", "state": "failed"},
+        "repos.b": {"root": "/b", "state": "failed"}, "repos.plain": {"root": "/p", "state": "no_published_index"}}})
+    monkeypatch.setenv(cloud_mod.SESSION_FOCUS_ENV, "repos.a")
+    monkeypatch.setattr(cloud_mod, "host_precondition_met", lambda: (True, ""))
+    monkeypatch.setattr(cloud_mod, "locate_existing_checkout", lambda slug: tmp_path)
+    seen = []
+    monkeypatch.setattr(worker_mod, "run", lambda keys, root, may_build=None: seen.append((keys, may_build)) or {"verdict": "ready"})
+    assert worker_mod.main([]) == 0
+    assert seen == [(["repos.a", "repos.b"], ["repos.a"])]
 
 
 def test_no_worker_starts_when_everything_landed(cloud_mod, worker_mod, monkeypatch, tmp_path):

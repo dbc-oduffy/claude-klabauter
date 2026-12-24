@@ -3447,17 +3447,17 @@ def land_example_retrieval_repo_repo_bundle(report: Report) -> None:
     example-retrieval-repo-em#2026-09-29 (`state/cross-repo/inbox/2026-09-29-example-retrieval-repo-
     em-cloud-setup-pull-bundle-before-daemon.md`): a session boots with the
     daemon holding the store before a bundle can land, so the pull must run
-    from THIS process — the one leg in the whole pipeline with a live proxy
-    and token in its environment (only tool shells get them; the daemon,
-    started later via the headersHelper, gets Claude Code's own bare env) —
-    and before `arm_retrieval_connect_helper` bakes in the daemon-start argv.
+    from THIS process and before `arm_retrieval_connect_helper` bakes in the daemon-start argv.
     Ordering pinned by `scripts/tests/test_cloud_setup_step_order.py`.
 
     One failure does not stop the loop. Each repo's outcome is recorded
     individually (`pull_outcome`), and the step raises at the end naming every
     repo whose published index did not land. A repo that publishes none is
-    recorded as that and fails nothing. `rag_work_target_index.py` retries after
-    boot; it never answers a failed pull with a local build.
+    recorded as that and fails nothing. A session's first `rag_work_target_index.py`
+    run retries the failures; it never answers one with a local build.
+
+    external-constraint: a cloud setup script has no GitHub credentials (only the
+    session's tool shells get them), so a private repo's pull fails here with a 403.
 
     invariant: gated on the installer having run to an end, not on its verdict.
     The pull needs the installed packages, not a healthy daemon.
@@ -3551,10 +3551,13 @@ def start_work_target_indexing(report: Report) -> None:
 
     Targets are the work targets (`SESSION_FOCUS_ENV`, else the focus key
     `land_example_retrieval_repo_repo_bundle` wrote) plus every other mounted repo
-    with a boot outcome. Only a repo still owed something reaches the worker: a
-    failed pull, or a work target that publishes no index. The readiness file is
-    written here, synchronously and for every repo, so a session that reads it
-    before the worker's first write still finds a verdict.
+    with a boot outcome. Only a work target that publishes no index reaches the
+    worker. The readiness file is written here, synchronously and for every repo,
+    so a session that reads it before the worker's first write still finds a verdict.
+
+    trap: a failed pull is recorded, never handed to the worker. It would inherit this
+    process's missing GitHub credentials, and hold the verdict at "indexing" through
+    retries that cannot succeed while a session shell could land the index at once.
     """
     if retrieval_half_skipped(report) or not report.rag_install or report.rag_install.get("exit_code") is None:
         report.rag_work_targets = {"skipped": "retrieval install did not run to an end"}
@@ -3587,8 +3590,7 @@ def start_work_target_indexing(report: Report) -> None:
     rag_root = report.rag_roots.get(RETRIEVAL_REPO_SLUG)
     status = worker.initial_status(worker.resolve_roots(every, known), rag_root)
     for key, outcome in landed.items():
-        settled = outcome["state"] == INDEX_READY or (outcome["state"] == INDEX_NOT_PUBLISHED and key not in focus)
-        if settled:
+        if outcome["state"] != INDEX_NOT_PUBLISHED or key not in focus:
             status["targets"][key].update(outcome)
     worker.write_status(status)
     keys = [key for key in every if status["targets"][key]["state"] == "queued"]
@@ -3598,8 +3600,7 @@ def start_work_target_indexing(report: Report) -> None:
     worker.LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(worker.LOG_PATH, "ab") as log:
         proc = subprocess.Popen(  # popup-intentional-last-resort: Linux-only cloud bootstrap
-            [sys.executable, str(Path(worker.__file__).resolve()), ",".join(keys),
-             "--may-build", ",".join(key for key in keys if key in focus)],
+            [sys.executable, str(Path(worker.__file__).resolve()), ",".join(keys)],
             stdout=log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -4292,9 +4293,10 @@ def _readiness_section(script: Path | None) -> str:
         )
     return (
         "## Retrieval readiness\n\n"
-        f"At session start run `python3 {script.as_posix()} --status` (exit 0 = ready). Not ready and nothing "
-        "indexing: run the same script with the work-target keys, comma-separated; never fall back "
-        "to grep without saying so.\n\n"
+        f"At session start run `python3 {script.as_posix()} --status` (exit 0 = ready). Verdict `not_ready`: "
+        "run the same script with no arguments before any code question. It downloads each published index "
+        "setup could not (setup has no GitHub credentials; your shell does), in about a minute. Never fall "
+        "back to grep without saying so.\n\n"
     )
 
 
