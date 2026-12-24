@@ -1,7 +1,7 @@
 """scripts/test_rag_ue_retrieval_install.py — the UE retrieval worker and its cloud_setup wiring.
 
-Hermetic: no process is spawned, no corpus is fetched and nothing is written outside
-`tmp_path`. The addon's commands are stubbed at `ue._run_step`, and `scripts/conftest.py`
+Hermetic: no corpus is fetched and nothing is written outside `tmp_path`; the lock and
+termination tests spawn only processes of their own. The addon's commands are stubbed at `ue._run_step`, and `scripts/conftest.py`
 fails any arm that reaches a real one.
 
 Run: python3 -m pytest scripts/test_rag_ue_retrieval_install.py -q
@@ -11,7 +11,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import signal
+import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -31,11 +36,11 @@ def ue(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "LOG_PATH", tmp_path / "ue-install.log")
     monkeypatch.setattr(module, "LOCK_PATH", tmp_path / "ue-install.lock")
     monkeypatch.setattr(module.worker, "STATUS_PATH", tmp_path / "index-readiness.json")
+    monkeypatch.setattr(module.cloud_setup, "RETRIEVAL_ENV_LOCK", tmp_path / "interpreter.lock")
     monkeypatch.delenv(module.ENGINE_VERSION_ENV, raising=False)
     monkeypatch.setattr(module.cloud_setup, "_claude_home", lambda: tmp_path / "claude-home" / ".claude")
     module.resolve_engine_version = module.engine_version
     module.started_from_a_test = module._started_from_a_test
-    module.exit_on_terminate = module._exit_on_terminate
     monkeypatch.setattr(module, "engine_version", lambda _root: "9.9")
     monkeypatch.setattr(module, "_started_from_a_test", lambda: False)
     monkeypatch.setattr(module, "_exit_on_terminate", lambda: None)
@@ -321,14 +326,11 @@ def test_serving_needs_the_structural_index_and_docs_band_not_vectors(ue):
 
 
 def test_a_step_returns_the_output_it_wrote_to_the_log(ue, addon, monkeypatch):
-    class _Done:
-        returncode = 3
+    def _run_tree(argv, log, **kwargs):
+        log.write(b"this step's line\nERROR: it broke\n")
+        return 3
 
-    def _run(argv, *, stdout, **kwargs):
-        stdout.write(b"this step's line\nERROR: it broke\n")
-        return _Done()
-
-    monkeypatch.setattr(ue.subprocess, "run", _run)
+    monkeypatch.setattr(ue.worker, "run_tree", _run_tree)
     ue.LOG_PATH.write_bytes(b"an earlier run's output\n")
 
     with open(ue.LOG_PATH, "ab") as log:
@@ -361,20 +363,20 @@ def test_two_concurrent_starts_run_exactly_once(ue, on_cloud, monkeypatch, capsy
     assert entered.wait(10)
 
     results["second"] = ue.main(["--run"])
-    held_during_the_first_run = ue.LOCK_PATH.exists()
+    held_during_the_first_run = ue.lock_holder() is not None
     release.set()
     first.join(10)
 
     assert results == {"first": 0, "second": 2}
     assert len(runs) == 1
     assert held_during_the_first_run
-    assert not ue.LOCK_PATH.exists()
+    assert ue.lock_holder() is None
     assert "a run is in flight" in capsys.readouterr().err
 
 
 def test_starts_that_race_for_the_lock_admit_exactly_one(ue):
     gate = threading.Barrier(8)
-    admitted: list[bool] = []
+    admitted: list[int | None] = []
 
     def _start():
         gate.wait(10)
@@ -386,14 +388,14 @@ def test_starts_that_race_for_the_lock_admit_exactly_one(ue):
     for thread in threads:
         thread.join(10)
 
-    assert sorted(admitted) == [False] * 7 + [True]
-    ue.release_lock()
-    assert not ue.LOCK_PATH.exists()
+    won = [fd for fd in admitted if fd is not None]
+    assert len(admitted) == 8 and len(won) == 1
+    ue.cloud_setup.release_file_lock(won[0])
+    assert ue.lock_holder() is None
 
 
 def test_a_refused_start_changes_nothing(ue, on_cloud, monkeypatch):
-    monkeypatch.setattr(ue.cloud_setup, "_pid_alive", lambda pid: pid == 4242)
-    ue.LOCK_PATH.write_text("4242", encoding="utf-8")
+    held = ue.acquire_lock()
     ue.write_status({"steps": {"structural": {"state": "running"}}, "pid": 4242})
     before = ue.STATUS_PATH.read_bytes()
     monkeypatch.setattr(ue, "run", lambda *a, **k: pytest.fail("ran beside a live run"))
@@ -401,42 +403,65 @@ def test_a_refused_start_changes_nothing(ue, on_cloud, monkeypatch):
     assert ue.main(["--run"]) == 2
 
     assert ue.STATUS_PATH.read_bytes() == before
-    assert ue.LOCK_PATH.read_text(encoding="utf-8") == "4242"
+    assert ue.lock_holder() == 4242
     assert not ue.LOG_PATH.exists()
+    ue.cloud_setup.release_file_lock(held)
 
 
-def test_a_lock_left_by_a_dead_run_is_taken_over(ue, monkeypatch):
-    monkeypatch.setattr(ue.cloud_setup, "_pid_alive", lambda pid: False)
-    ue.LOCK_PATH.write_text("4242", encoding="utf-8")
+def test_a_dead_runs_pid_reused_by_a_live_process_blocks_nothing(ue, on_cloud, monkeypatch, capsys):
+    reused = os.getppid()
+    ue.LOCK_PATH.write_text(str(reused), encoding="utf-8")
+    ue.write_status({"pid": reused, "steps": {"docs": {"state": "running"}}})
 
-    assert ue.lock_holder() is None
-    assert ue.acquire_lock() is True
-    assert ue.LOCK_PATH.read_text(encoding="utf-8") == str(ue.os.getpid())
-    ue.release_lock()
-
-
-def test_a_dead_runs_lock_carrying_this_pid_is_not_mistaken_for_this_run(ue):
-    ue.LOCK_PATH.write_text(str(ue.os.getpid()), encoding="utf-8")
-
-    assert ue.lock_holder() is None
-    assert ue.acquire_lock() is True
-    assert ue.lock_holder() == ue.os.getpid()
-    ue.release_lock()
+    assert ue.main(["--status"]) == 1
+    assert json.loads(capsys.readouterr().out)["verdict"] == "interrupted"
+    monkeypatch.setattr(ue, "run", lambda *a, **k: {"verdict": "ready"})
+    assert ue.main(["--run"]) == 0
 
 
-def test_a_lock_still_being_written_counts_as_held_until_it_ages_out(ue, monkeypatch):
-    ue.LOCK_PATH.write_text("", encoding="utf-8")
+_HOLDER = """
+import sys, time
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import cloud_setup
+from pathlib import Path
+assert cloud_setup.try_file_lock(Path(sys.argv[2])) is not None
+print("held", flush=True)
+time.sleep(120)
+"""
 
-    assert ue.lock_holder() == 0
-    assert ue.acquire_lock() is False
-    monkeypatch.setattr(ue, "LOCK_UNREADABLE_GRACE_S", 0.0)
-    assert ue.acquire_lock() is True
-    ue.release_lock()
+
+@pytest.mark.spawns_process
+def test_a_killed_process_leaves_its_lock_free(ue):
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _HOLDER, str(_SCRIPTS), str(ue.LOCK_PATH)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        assert ue.lock_holder() == 0
+        assert ue.acquire_lock(sleep=lambda _s: None) is None
+    finally:
+        holder.kill()
+        holder.wait(30)
+        holder.stdout.close()
+
+    held = ue.acquire_lock()
+    assert held is not None
+    ue.cloud_setup.release_file_lock(held)
+
+
+def test_a_probe_of_the_lock_does_not_turn_a_starter_away(ue):
+    probe = ue.cloud_setup.try_file_lock(ue.LOCK_PATH)
+
+    held = ue.acquire_lock(sleep=lambda _s: ue.cloud_setup.release_file_lock(probe))
+
+    assert held is not None
+    ue.cloud_setup.release_file_lock(held)
 
 
 def test_the_lock_is_given_up_when_the_run_raises(ue, on_cloud, monkeypatch):
     def _boom(*a, **k):
-        assert ue.LOCK_PATH.exists()
+        assert ue.lock_holder() is not None
         raise RuntimeError("a step blew up")
 
     monkeypatch.setattr(ue, "run", _boom)
@@ -444,27 +469,122 @@ def test_the_lock_is_given_up_when_the_run_raises(ue, on_cloud, monkeypatch):
     with pytest.raises(RuntimeError):
         ue.main(["--run"])
 
-    assert not ue.LOCK_PATH.exists()
-    assert ue.acquire_lock() is True
-    ue.release_lock()
+    assert ue.lock_holder() is None
 
 
-def test_a_terminated_run_gives_up_its_lock(ue, on_cloud, monkeypatch):
-    handlers: dict = {}
-    monkeypatch.setattr(ue, "_exit_on_terminate", ue.exit_on_terminate)
-    monkeypatch.setattr(ue.signal, "signal", lambda number, handler: handlers.__setitem__(number, handler))
+_TERMINATED_RUN = """
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import rag_ue_retrieval_install as ue
+from pathlib import Path
+tmp = Path(sys.argv[2])
+ue.STATUS_PATH, ue.LOG_PATH, ue.LOCK_PATH = tmp / "status", tmp / "log", tmp / "lock"
+ue.worker.STATUS_PATH = tmp / "index-status"
+ue.cloud_setup.RETRIEVAL_ENV_LOCK = tmp / "interpreter.lock"
+ue.cloud_setup.host_precondition_met = lambda: (True, "ok")
+ue.cloud_setup.locate_existing_checkout = lambda _name: tmp
+ue.engine_version = lambda _root: "9.9"
+ue._started_from_a_test = lambda: False
+ue.plan = lambda *_a: [{"name": "structural", "argv": [sys.executable, "-c", *sys.argv[3:6]]}]
+sys.exit(ue.main(["--run"]))
+"""
+_GRANDCHILD = """
+import sys, time
+while True:
+    with open(sys.argv[1], "a") as beat:
+        beat.write("x")
+    time.sleep(0.05)
+"""
+_CHILD = """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
+time.sleep(120)
+"""
 
-    def _terminated(*_args, **_kwargs):
-        assert ue.LOCK_PATH.exists()
-        handlers[ue.signal.SIGTERM](ue.signal.SIGTERM, None)
 
-    monkeypatch.setattr(ue, "run", _terminated)
+@pytest.mark.spawns_process
+@pytest.mark.skipif(os.name == "nt", reason="Windows delivers no SIGTERM; a killed run frees its lock by dying")
+def test_a_terminated_run_ends_its_whole_step_then_gives_up_its_lock(ue, tmp_path):
+    beat = tmp_path / "beat"
+    driver = tmp_path / "driver.py"
+    driver.write_text(_TERMINATED_RUN, encoding="utf-8")
+    run = subprocess.Popen(
+        [sys.executable, str(driver), str(_SCRIPTS), str(tmp_path), _CHILD, _GRANDCHILD, str(beat)]
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not beat.exists() and time.monotonic() < deadline and run.poll() is None:
+            time.sleep(0.05)
+        assert beat.exists()
+        ue.LOCK_PATH = tmp_path / "lock"
+        assert ue.lock_holder() is not None
 
-    with pytest.raises(SystemExit) as ended:
-        ue.main(["--run"])
+        run.send_signal(signal.SIGTERM)
 
-    assert ended.value.code == 143
-    assert not ue.LOCK_PATH.exists()
+        assert run.wait(60) == 143
+    finally:
+        if run.poll() is None:
+            run.kill()
+    size = beat.stat().st_size
+    time.sleep(0.5)
+    assert beat.stat().st_size == size
+    assert ue.lock_holder() is None
+
+
+# ---------------------------------------------------------------------------
+# One install into the interpreter at a time
+# ---------------------------------------------------------------------------
+
+
+def test_the_structural_step_waits_for_the_write_profile(ue, monkeypatch):
+    answers = iter([
+        {"verdict": "indexing"},
+        {"verdict": "indexing", "phase": "write_profile", "pid": 7},
+        {"verdict": "indexing", "phase": "index", "pid": 7},
+    ])
+    monkeypatch.setattr(ue.worker, "read_status", lambda: next(answers))
+    monkeypatch.setattr(ue.cloud_setup, "_pid_alive", lambda _pid: True)
+    waits: list[float] = []
+
+    ue._wait_for_write_profile(waits.append, clock=lambda: 0.0)
+
+    assert waits == [ue.RESTART_POLL_S] * 2
+
+
+def test_a_dead_indexing_worker_is_not_waited_for(ue, monkeypatch):
+    monkeypatch.setattr(ue.cloud_setup, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(ue.worker, "read_status", lambda: {"verdict": "indexing", "phase": "write_profile", "pid": 7})
+
+    ue._wait_for_write_profile(lambda _s: pytest.fail("waited"), clock=lambda: 0.0)
+
+
+def test_the_structural_step_holds_the_interpreter_and_no_other_step_does(ue, addon, tmp_path, monkeypatch):
+    held: dict[str, bool] = {}
+    _stub_steps(ue, monkeypatch)
+    stubbed = ue._run_step
+
+    def _run_step(step, addon_root, log):
+        with ue.cloud_setup.interpreter_install_lock() as free:
+            held[step["name"]] = not free
+        return stubbed(step, addon_root, log)
+
+    monkeypatch.setattr(ue, "_run_step", _run_step)
+
+    ue.run(str(addon), str(tmp_path / "host"), sleep=lambda _s: None)
+
+    assert held == {"reach": False, "structural": True, "docs": False, "serving": False}
+
+
+def test_the_structural_step_is_not_run_beside_another_install(ue, addon, tmp_path, monkeypatch):
+    ran = _stub_steps(ue, monkeypatch)
+    monkeypatch.setattr(ue.worker, "RUN_TIMEOUT_S", 0.0)
+
+    with ue.cloud_setup.interpreter_install_lock():
+        status = ue.run(str(addon), str(tmp_path / "host"), sleep=lambda _s: None)
+
+    assert "structural" not in ran
+    assert "held the retrieval interpreter" in status["steps"]["structural"]["reason"]
 
 
 def test_a_run_started_from_a_test_is_refused(ue, on_cloud, monkeypatch):
@@ -515,7 +635,6 @@ def test_status_exits_zero_only_when_ready(ue, steps, expected):
 
 
 def test_status_reports_a_killed_run_as_interrupted_and_starts_nothing(ue, monkeypatch, capsys):
-    monkeypatch.setattr(ue.cloud_setup, "_pid_alive", lambda pid: False)
     ue.write_status({
         "pid": 16840,
         "steps": {"structural": {"state": "failed", "rc": 1}, "docs": {"state": "running"}, "restart": {"state": "queued"}},
@@ -533,7 +652,6 @@ def test_status_reports_a_killed_run_as_interrupted_and_starts_nothing(ue, monke
     assert printed["steps"]["restart"]["state"] == "interrupted"
     assert printed["steps"]["structural"]["state"] == "failed"
     assert ue.STATUS_PATH.read_bytes() == before
-    assert not ue.LOCK_PATH.exists()
     assert not ue.LOG_PATH.exists()
 
 
@@ -541,7 +659,7 @@ def test_status_reports_a_queued_run_that_never_started_as_interrupted(ue, monke
     ue.write_status({"steps": {"docs": {"state": "queued"}}})
     assert ue.reported_status()["verdict"] == "installing"
 
-    monkeypatch.setattr(ue, "LOCK_UNREADABLE_GRACE_S", 0.0)
+    monkeypatch.setattr(ue, "QUEUED_GRACE_S", 0.0)
 
     assert ue.main(["--status"]) == 1
     printed = json.loads(capsys.readouterr().out)
@@ -549,12 +667,13 @@ def test_status_reports_a_queued_run_that_never_started_as_interrupted(ue, monke
     assert "never started" in printed["reason"]
 
 
-def test_status_reports_a_live_run_as_installing(ue, monkeypatch, capsys):
-    monkeypatch.setattr(ue.cloud_setup, "_pid_alive", lambda pid: pid == 4242)
+def test_status_reports_a_live_run_as_installing(ue, capsys):
+    held = ue.acquire_lock()
     ue.write_status({"pid": 4242, "steps": {"docs": {"state": "running"}}})
 
     assert ue.main(["--status"]) == 1
     assert json.loads(capsys.readouterr().out)["verdict"] == "installing"
+    ue.cloud_setup.release_file_lock(held)
 
 
 def test_status_keeps_the_last_finished_run_while_the_next_is_in_flight(ue, addon, tmp_path, monkeypatch):
@@ -652,8 +771,7 @@ def test_a_host_install_left_in_the_background_is_named_to_the_worker(cloud, ue)
 
 
 def test_a_run_in_flight_is_left_alone(cloud, ue, monkeypatch):
-    monkeypatch.setattr(cloud, "_pid_alive", lambda pid: pid == 31337)
-    ue.LOCK_PATH.write_text("31337", encoding="utf-8")
+    held = ue.acquire_lock()
     ue.write_status({"pid": 31337, "steps": {"structural": {"state": "running"}}})
     before = ue.STATUS_PATH.read_bytes()
     report = cloud.Report()
@@ -663,6 +781,7 @@ def test_a_run_in_flight_is_left_alone(cloud, ue, monkeypatch):
     assert cloud.spawned == []
     assert report.ue_retrieval["in_flight"] == 31337
     assert ue.STATUS_PATH.read_bytes() == before
+    ue.cloud_setup.release_file_lock(held)
 
 
 def test_a_worker_that_cannot_start_is_not_left_reading_installing(cloud, ue, monkeypatch):

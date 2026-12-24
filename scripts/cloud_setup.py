@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import contextlib
 import json
 import os
 import platform
@@ -2746,20 +2747,21 @@ SCRATCH_ROOT_KEYS: dict[str, str] = {
 UE_ADDON_BUILD_SCRATCH_KEY = f"{RETRIEVAL_MODULE_PREFIX}_ue_addon.build_scratch_root"
 
 _TEMP_LAYOUT_MODULE_REL = Path("coordinator_core") / "temp_layout.py"
-_temp_layout_cache: list = []
+_LOCKED_WRITE_MODULE_REL = Path("coordinator_core") / "locked_write.py"
+_engine_modules: dict = {}
 
 
-def _temp_layout_module():
-    """`coordinator_core/temp_layout.py`, loaded once by file path for the same
+def _engine_module(rel: Path):
+    """The engine module at `rel`, loaded once by file path for the same
     reason and from the same two trees as `_hook_plane_module`."""
-    if _temp_layout_cache:
-        return _temp_layout_cache[0]
+    if rel in _engine_modules:
+        return _engine_modules[rel]
     import importlib.util
 
-    name = "_cloud_setup_temp_layout"
+    name = f"_cloud_setup_{rel.stem}"
     for path in (
-        Path(__file__).resolve().parent.parent / _TEMP_LAYOUT_MODULE_REL,
-        Path(CLONES["klabauter"]["dest"]) / _TEMP_LAYOUT_MODULE_REL,
+        Path(__file__).resolve().parent.parent / rel,
+        Path(CLONES["klabauter"]["dest"]) / rel,
     ):
         if not path.is_file():
             continue
@@ -2767,12 +2769,57 @@ def _temp_layout_module():
         if spec is None or spec.loader is None:
             continue
         module = importlib.util.module_from_spec(spec)
-        # trap: the module declares dataclasses, which resolve their own module through sys.modules.
+        # trap: the modules declare dataclasses, which resolve their own module through sys.modules.
         sys.modules[name] = module
         spec.loader.exec_module(module)
-        _temp_layout_cache.append(module)
+        _engine_modules[rel] = module
         return module
-    raise RuntimeError(f"{_TEMP_LAYOUT_MODULE_REL} not found beside this script or in the engine clone")
+    raise RuntimeError(f"{rel} not found beside this script or in the engine clone")
+
+
+def try_file_lock(path: Path) -> "int | None":
+    """Take the OS lock on `path` without waiting: an open descriptor, or None when another
+    holder has it. invariant: the kernel releases it when the holder dies, so nothing here
+    reads a pid to decide liveness, and the file is never unlinked (two openers would then
+    lock two files)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if _engine_module(_LOCKED_WRITE_MODULE_REL)._plat_try_lock(fd):
+            return fd
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
+
+
+def release_file_lock(fd: int) -> None:
+    try:
+        _engine_module(_LOCKED_WRITE_MODULE_REL)._plat_unlock(fd)
+    finally:
+        os.close(fd)
+
+
+#: Held by whichever process is installing into the shared retrieval interpreter: the
+#: work-target worker's write profile, the UE worker's structural step, the uv cache clean.
+RETRIEVAL_ENV_LOCK = RAG_INSTALL_DEFERRED_LOG.with_name("retrieval-interpreter-install.lock")
+ENV_LOCK_POLL_S = 2.0
+
+
+@contextlib.contextmanager
+def interpreter_install_lock(wait_s: float = 0.0, *, sleep=time.sleep, clock=time.monotonic):
+    """Hold `RETRIEVAL_ENV_LOCK`; yields False when it stayed taken for `wait_s`."""
+    deadline = clock() + wait_s
+    fd = try_file_lock(RETRIEVAL_ENV_LOCK)
+    while fd is None and clock() < deadline:
+        sleep(ENV_LOCK_POLL_S)
+        fd = try_file_lock(RETRIEVAL_ENV_LOCK)
+    try:
+        yield fd is not None
+    finally:
+        if fd is not None:
+            release_file_lock(fd)
 
 
 def scratch_root_targets(report: Report) -> "dict[str, Path]":
@@ -2783,7 +2830,7 @@ def scratch_root_targets(report: Report) -> "dict[str, Path]":
     spells a host path and the roots stay off a RAM-backed temp dir. The
     container lives for one session, so its temp dir is already session-scoped.
     """
-    parent = _temp_layout_module()._disk_backed_parent(Path(tempfile.gettempdir()))
+    parent = _engine_module(_TEMP_LAYOUT_MODULE_REL)._disk_backed_parent(Path(tempfile.gettempdir()))
     targets = {key: parent / dirname for key, dirname in SCRATCH_ROOT_KEYS.items()}
     addon_key = MACHINE_LOCAL_REPO_KEYS[RETRIEVAL_UE_ADDON_SLUG]
     if report.rag_roots.get(RETRIEVAL_UE_ADDON_SLUG) or addon_key in mounted_sibling_checkouts():
@@ -2795,9 +2842,10 @@ def register_scratch_roots(report: Report) -> None:
     """Set the scratch and build roots in the machine-local registry and create
     their directories.
 
-    Never overwrites: a key that already answers keeps its value. Each key's
-    verdict lands in ``report.machine_local_keys``; a write that was attempted
-    and refused raises once every key has been tried.
+    Never overwrites: a key that already answers keeps its value, and its
+    directory is created too when it is gone. Each key's verdict lands in
+    ``report.machine_local_keys``; a write or a directory that was refused
+    raises once every key has been tried.
     """
     targets = scratch_root_targets(report)
     for key in targets:
@@ -2818,10 +2866,16 @@ def register_scratch_roots(report: Report) -> None:
     for key, directory in targets.items():
         existing = _ml("get", key)
         current = existing.stdout.strip() if existing.returncode == 0 else ""
+        directory = Path(current) if current else directory
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            report.machine_local_keys[key] = f"failed to create {directory}: {exc}"
+            refused.append(key)
+            continue
         if current:
             report.machine_local_keys[key] = current
             continue
-        directory.mkdir(parents=True, exist_ok=True)
         result = _ml("set", key, str(directory))
         if result.returncode == 0:
             report.machine_local_keys[key] = str(directory)
@@ -2831,7 +2885,7 @@ def register_scratch_roots(report: Report) -> None:
             )
             refused.append(key)
     if refused:
-        raise RuntimeError(f"machine-local refused to set {', '.join(refused)}")
+        raise RuntimeError(f"not usable: {', '.join(f'{key} ({report.machine_local_keys[key]})' for key in refused)}")
 
 
 def register_machine_local_repo_keys(report: Report) -> None:
@@ -5114,15 +5168,19 @@ def reclaim_uv_cache(report: Report) -> None:
         return
     verdict["bytes_before"] = _dir_size_bytes(cache_dir)
     try:
-        result = subprocess.run(
-            [uv, "cache", "clean"],
-            capture_output=True,
-            text=True,
-            timeout=UV_CACHE_CLEAN_TIMEOUT_S,
-            # stdin explicitly closed, not inherited; see _git_clone's comment.
-            stdin=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        with interpreter_install_lock() as free:
+            if not free:
+                verdict["skipped"] = "a background worker is installing into the retrieval interpreter"
+                return
+            result = subprocess.run(
+                [uv, "cache", "clean"],
+                capture_output=True,
+                text=True,
+                timeout=UV_CACHE_CLEAN_TIMEOUT_S,
+                # stdin explicitly closed, not inherited; see _git_clone's comment.
+                stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
     except (OSError, subprocess.TimeoutExpired) as e:
         verdict["error"] = f"{type(e).__name__}: {e}"
         return
@@ -5547,6 +5605,8 @@ def main(argv: "list[str] | None" = None) -> int:
         lambda: land_example_retrieval_repo_repo_bundle(report),
         report,
     )
+    # invariant: BEFORE both background workers start, since they install through the cache.
+    run_step("reclaim uv cache", lambda: reclaim_uv_cache(report), report)
     # AFTER the bundle pull: it reads the focus key that step writes.
     run_step(
         "start work-target indexing",
@@ -5554,9 +5614,6 @@ def main(argv: "list[str] | None" = None) -> int:
         report,
     )
     run_step("start UE retrieval install", lambda: start_ue_retrieval_install(report), report)
-    # Directly after the one step that fills the cache, so no later step runs
-    # on a volume still carrying it.
-    run_step("reclaim uv cache", lambda: reclaim_uv_cache(report), report)
     run_step("arm retrieval connect helper", lambda: arm_retrieval_connect_helper(report), report)
     run_step("verify MCP registration", lambda: verify_mcp_registration(report), report)
     # AFTER the retrieval install, not beside the other settings writes: that

@@ -112,54 +112,13 @@ def _resolve_git_dir(cwd: Union[str, Path]) -> str:
 
 
 def _resolve_session_id(git_dir: str) -> str:
-    """Delegates to ``coordinator_core.session.core.resolve_session_id``
-    (KS-6, 2026-08-07): the ``SESSION_ENV_PRECEDENCE`` ladder
-    (``COORDINATOR_SESSION_ID``, ``CODEX_THREAD_ID``, ``CLAUDE_SESSION_ID``,
-    ``CLAUDE_CODE_SESSION_ID``), widened from the prior 2-tier (legacy env
-    -> platform env) chain to match the canonical reference -- see
-    ``SESSION_ENV_PRECEDENCE``'s own docstring for the prior break-class
-    defect two disagreeing copies of this ladder caused.
+    """The committing session's id, or `""` when the caller carried none.
 
-    Tier 3->4 (the `<hub>/.current-session-id`
-    sentinel file, plus its liveness gate `_sentinel_session_live`) was
-    REMOVED here, not merely gated -- KS-1. Two independent reasons: (1) it
-    is unsound by construction under this fleet's concurrency, documented
-    as last-writer-wins in `coordinator_core/bash_guards
-    /guard_inprocess_search.py` ~L84 -- ~18 concurrent sessions on one
-    shared worktree means even a freshly-written sentinel hands session A
-    the id of whichever session wrote last, so a liveness gate only makes
-    it confidently wrong rather than obviously wrong; (2) its writer,
-    `session-init.py` (coordinator-content-repo SessionStart hook), was deleted by PM
-    directive 2026-07-15 ("full-kill-keep-fast-orientation") -- no
-    production writer survives anywhere. `git_dir` is accepted (and
-    resolved by callers) purely for the Deliverable-Id lookups below, which
-    still need it. `_sentinel_session_live` (added by dd6ffcbcc to gate
-    this now-deleted tier) was removed alongside it -- do not restore
-    either without a new writer for the sentinel file.
-
-    Mirrored by hand in `coordinator/bin/coordinator-prepare-commit-msg`'s
-    own `_resolve_session_id` (that script cannot cheaply import
-    `coordinator_core` on its hot commit-hook path) -- this function,
-    delegating to `core.resolve_session_id`, is that mirror's source of
-    truth; a change here must be mirrored there too. The warm-served branch
-    below needs NO mirror: that hook script runs in the committing session's
-    own cold process and is never served by the warm server, so
-    `in_warm_served_request()` is False there by construction.
-
-    WARM-SERVED CALLS DO NOT REACH THE ENVIRONMENT TIERS. Inside a warm
-    dispatch this process's `os.environ` belongs to whoever spawned the
-    server, not to the session being served, so degrading to it stamps a
-    stranger's id into another session's commit -- measured across three
-    repos on 2026-08-29 (`state/bug-backlog/2026-08-29-the-warm-door-s-exe-
-    route-stamps-the-ser-47373b19c77e.yaml`). Warm therefore resolves from
-    tier 0 alone and returns EMPTY when the caller carried nothing, which
-    `compute_missing_trailer_args` turns into an omitted trailer. An absent
-    Session-Id is recoverable and honest; a confidently wrong one is neither,
-    and is what made the 2026-08-29 window unusable as an attribution key.
-    Cold is untouched: `os.environ` there IS the caller's own."""
-    # Routed through the one
-    # shared accessor (session.core.attributable_session_id) rather than
-    # re-deriving the warm/cold branch here.
+    invariant: inside a warm dispatch the environment belongs to whoever spawned the server,
+    so only the caller's own id is read there; an absent Session-Id is recoverable, a
+    stranger's is not. `coordinator-prepare-commit-msg` is served warm too and reaches this
+    through `compute_missing_trailer_args`.
+    """
     return _session_core.attributable_session_id()
 
 

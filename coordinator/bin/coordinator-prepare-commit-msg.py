@@ -185,18 +185,24 @@ Deliverable-Id spec: coordinator-content-repo coordinator/schemas/handoff.schema
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 # trap: a hook served by the warm engine does not inherit git's environment, so the index git
 # named (a pathspec commit's temporary one) reaches this file as an argument from its wrapper.
 _INDEX_ARG = "--git-index-file="
-_index_file = ""
+# invariant: one invocation's facts travel in its context, never in module or process state: an
+# overrunning trailer thread outlives its request, whose process then serves other repos.
+_index_file: "contextvars.ContextVar[str]" = contextvars.ContextVar("commit_msg_index_file", default="")
+_captured_dir: "contextvars.ContextVar[str]" = contextvars.ContextVar("commit_msg_dir", default="")
+_deadline: "contextvars.ContextVar[float | None]" = contextvars.ContextVar("commit_msg_deadline", default=None)
 
 # invariant: mirrors coordinator_core.git.commit_trailers' tier-0 bounds.
 _ARTIFACT_SUFFIXES = (".md",)
@@ -204,6 +210,7 @@ _FRONTMATTER_HEAD_BYTES = 64 * 1024
 _TIER0_MAX_ARTIFACTS = 32
 
 _TRAILER_BUDGET_SECS = 15.0
+_REWRITE_TIMEOUT_SECS = 15.0
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -249,6 +256,10 @@ def _no_console_creationflags() -> dict:
     if os.name != "nt":
         return {}
     return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+
+
+def _work_dir() -> str:
+    return _captured_dir.get() or os.getcwd()
 
 
 def _resolve_git_dir() -> str:
@@ -298,7 +309,7 @@ def _resolve_git_dir() -> str:
          docstring both already rely on that same invariant for their own
          relative-path git calls), so no upward directory walk is needed
          or attempted.
-         - a DIRECTORY there is an ordinary repo's git-dir: return ``".git"``.
+         - a DIRECTORY there is an ordinary repo's git-dir: return its absolute path.
          - a FILE there is a linked worktree or submodule gitlink: parse its
            ``gitdir: <path>`` first line and resolve that path relative to
            the FILE's own directory (not cwd) if it is not already
@@ -314,14 +325,14 @@ def _resolve_git_dir() -> str:
     silently.
     """
     try:
+        cwd = _work_dir()
         env_git_dir = os.environ.get("GIT_DIR", "").strip()
         if env_git_dir:
-            return env_git_dir
+            return os.path.join(cwd, env_git_dir)
 
-        cwd = os.getcwd()
         dotgit = os.path.join(cwd, ".git")
         if os.path.isdir(dotgit):
-            return ".git"
+            return dotgit
         if os.path.isfile(dotgit):
             with open(dotgit, encoding="utf-8") as fh:
                 first_line = fh.readline().strip()
@@ -485,7 +496,9 @@ def _resolve_staged_paths(timeout: float = 10.0) -> "list | None":
 
         return [
             p
-            for p in commit_resolution.names(git_dir, timeout, _index_file or None)
+            for p in commit_resolution.names(
+                git_dir, timeout, _index_file.get() or None, cwd=_work_dir(), save_until=_deadline.get()
+            )
             if p.strip()
         ]
     except Exception as exc:
@@ -573,7 +586,7 @@ def _resolve_deliverable_id_from_paths(
     found = {}
     for rel_path in paths:
         try:
-            with open(rel_path, "rb") as fh:
+            with open(os.path.join(_work_dir(), rel_path), "rb") as fh:
                 text = fh.read(_FRONTMATTER_HEAD_BYTES).decode("utf-8", errors="replace")
         except Exception:
             continue
@@ -587,7 +600,7 @@ def _resolve_deliverable_id_from_paths(
                 if resolve_claim_state is not None and session_id:
                     try:
                         claim = resolve_claim_state(
-                            Path(rel_path), common_dir=common_dir
+                            Path(_work_dir()) / rel_path, common_dir=common_dir
                         )
                         holder = claim.holder
                     except Exception:
@@ -728,11 +741,11 @@ def _resolve_deliverable_id_from_claimed_plan() -> str:
             split_frontmatter,
         )
 
-        plan_path = resolve_claimed_plan_path()
+        plan_path = resolve_claimed_plan_path(_work_dir())
         if not plan_path:
             return ""
 
-        with open(plan_path, encoding="utf-8") as fh:
+        with open(os.path.join(_work_dir(), plan_path), encoding="utf-8") as fh:
             text = fh.read()
     except Exception:
         return ""
@@ -796,7 +809,7 @@ def _resolve_deliverable_id(git_dir: str, session_id: str, paths: "list | None" 
         if deliverable_id:
             return deliverable_id
 
-    cwd = os.getcwd()
+    cwd = _work_dir()
     claims = _list_held_plan_claims(cwd)
     deliverable_id = _resolve_deliverable_id_from_scope_match(cwd, paths or [], claims)
     if deliverable_id:
@@ -1026,12 +1039,11 @@ def _compute_trailer_args(commit_msg_file: str) -> list:
 def _trailer_args_within_budget(commit_msg_file: str) -> "list | None":
     """The trailer arguments, or `None` when computing them outlived the budget.
     The computation only reads, so an overrun is left to finish on its daemon thread."""
-    import contextvars
-
     budget = _trailer_budget_secs()
     if budget <= 0:
         return None
     box: list = []
+    _deadline.set(time.monotonic() + budget)
     context = contextvars.copy_context()
 
     def _work() -> None:
@@ -1047,13 +1059,20 @@ def _trailer_args_within_budget(commit_msg_file: str) -> "list | None":
 
 
 def main(argv: list) -> int:
-    global _index_file
-    _index_file = next(
-        (arg[len(_INDEX_ARG):] for arg in argv if arg.startswith(_INDEX_ARG)), ""
+    return contextvars.copy_context().run(_main, argv)
+
+
+def _main(argv: list) -> int:
+    _captured_dir.set(os.getcwd())
+    _index_file.set(
+        next((arg[len(_INDEX_ARG):] for arg in argv if arg.startswith(_INDEX_ARG)), "")
     )
     argv = [arg for arg in argv if not arg.startswith(_INDEX_ARG)]
     commit_msg_file = argv[0] if argv else ""
-    if not commit_msg_file or not os.path.isfile(commit_msg_file):
+    if not commit_msg_file:
+        return 0
+    commit_msg_file = os.path.join(_work_dir(), commit_msg_file)
+    if not os.path.isfile(commit_msg_file):
         return 0
 
     _warn_hyphen_range_subject(commit_msg_file)
@@ -1075,11 +1094,26 @@ def main(argv: list) -> int:
         # which by now may belong to a later commit.
         return 0
 
+    timeout = _REWRITE_TIMEOUT_SECS
+    left = abandon.remaining() if abandon is not None else None
+    if left is not None:
+        timeout = min(timeout, left - abandon.REPLY_MARGIN_SECS / 2)
+    if timeout <= 0:
+        sys.stderr.write(
+            "coordinator-prepare-commit-msg: no time left to write the trailers; the "
+            "commit proceeds without them.\n"
+        )
+        return 0
+
     try:
+        # trap: a rerun of this hook can race the first run's rewrite; `addIfDifferent` keeps a
+        # trailer that is already anywhere in the block from landing twice.
         subprocess.run(
-            ["git", "interpret-trailers", "--no-divider", "--in-place", *trailer_args, commit_msg_file],
+            ["git", "interpret-trailers", "--no-divider", "--in-place",
+             "--if-exists", "addIfDifferent", *trailer_args, commit_msg_file],
+            cwd=_work_dir(),
             capture_output=True,
-            timeout=15,
+            timeout=timeout,
             **_no_console_creationflags(),
         )
     except Exception:
@@ -1099,7 +1133,7 @@ def _engine_trailer_args(commit_msg_file: str, git_dir: str) -> "list | None":
 
         has_deliverable = _has_trailer_line(commit_msg_file, "Deliverable-Id:")
         paths = None if has_deliverable else _resolve_staged_paths()
-        trailer_args = compute_missing_trailer_args(commit_msg_file, os.getcwd(), paths)
+        trailer_args = compute_missing_trailer_args(commit_msg_file, _work_dir(), paths)
     except Exception:
         return None
     return trailer_args + _operator_trailer_args(commit_msg_file, git_dir)

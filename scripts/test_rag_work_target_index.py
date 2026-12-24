@@ -1,6 +1,6 @@
 """scripts/test_rag_work_target_index.py — the work-target readiness worker's contract with its host.
 
-Hermetic: no process is spawned and nothing is written outside `tmp_path`. The host CLI is
+Hermetic: nothing is written outside `tmp_path`, and only the process-tree test spawns. The host CLI is
 stubbed at `worker._run`; the kind probe is executed in-process against a fake checkout.
 
 Run: python3 -m pytest scripts/test_rag_work_target_index.py -q
@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -26,6 +29,7 @@ def worker(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "STATUS_PATH", tmp_path / "readiness.json")
     monkeypatch.setattr(module, "LOG_PATH", tmp_path / "index.log")
+    monkeypatch.setattr(module.cloud_setup, "RETRIEVAL_ENV_LOCK", tmp_path / "interpreter.lock")
     return module
 
 
@@ -193,3 +197,64 @@ def test_the_fleet_worker_never_guesses_a_kind_the_probe_could_not_detect(worker
     detected, undetected = calls[1], calls[3]
     assert detected[-3:] == ["--kind", "python", "--non-interactive"]
     assert "--kind" not in undetected and "--non-interactive" not in undetected and undetected[-1] == "--strict"
+
+
+_GRANDCHILD = """
+import sys, time
+while True:
+    with open(sys.argv[1], "a") as beat:
+        beat.write("x")
+    time.sleep(0.05)
+"""
+_CHILD = """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
+time.sleep(120)
+"""
+
+
+def _assert_stopped(beat: Path) -> None:
+    time.sleep(0.3)
+    size = beat.stat().st_size
+    assert size > 0
+    time.sleep(0.5)
+    assert beat.stat().st_size == size
+
+
+@pytest.mark.spawns_process
+def test_a_timed_out_step_ends_the_processes_it_started(worker, tmp_path):
+    beat = tmp_path / "beat"
+    argv = [sys.executable, "-c", _CHILD, _GRANDCHILD, str(beat)]
+
+    def _wait_then_expire():
+        while not beat.exists():
+            time.sleep(0.05)
+
+    with open(tmp_path / "log", "ab") as log:
+        starter = threading.Thread(target=_wait_then_expire)
+        starter.start()
+        with pytest.raises(subprocess.TimeoutExpired):
+            worker.run_tree(argv, log, timeout=5.0)
+        starter.join(30)
+
+    _assert_stopped(beat)
+
+
+def test_the_write_profile_never_overlaps_another_install(worker, mounted, tmp_path, monkeypatch):
+    held: list[bool] = []
+
+    def _run(argv, _log):
+        if argv == worker.write_profile_argv(str(tmp_path / "host")):
+            with worker.cloud_setup.interpreter_install_lock() as free:
+                held.append(not free)
+        return 0
+
+    monkeypatch.setattr(worker, "_write_profile_missing", lambda: True)
+    monkeypatch.setattr(worker, "_run", _run)
+    monkeypatch.setattr(worker, "pull_bundle", lambda *_a, **_k: 0)
+    monkeypatch.setattr(worker.rag_fleet_register, "detect_kind", lambda *_a: "python")
+
+    status = worker.run(["repos.alpha"], str(tmp_path / "host"))
+
+    assert held == [True]
+    assert status["verdict"] == "ready"

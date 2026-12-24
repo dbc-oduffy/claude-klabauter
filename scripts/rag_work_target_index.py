@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -129,14 +130,45 @@ def initial_status(roots: dict[str, str | None], rag_root: str) -> dict:
 #: proxy otherwise leaves the worker status at "indexing" forever. Probes use PROBE_TIMEOUT_S.
 RUN_TIMEOUT_S = 1800.0
 PROBE_TIMEOUT_S = 30.0
+KILL_WAIT_S = 5.0
 _TIMEOUT_RC = 124
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """End `proc` and everything it started, and wait (bounded) for the group to be gone."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_S, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # popup-intentional-last-resort: cloud-only script
+        proc.kill()
+        proc.wait(timeout=KILL_WAIT_S)
+        return
+    deadline = time.monotonic() + KILL_WAIT_S
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=KILL_WAIT_S)
+        while time.monotonic() < deadline:
+            os.killpg(proc.pid, 0)
+            time.sleep(0.05)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_tree(argv: list[str], log, *, cwd: str | None = None, timeout: float | None = None) -> int:
+    """Run one command, output to `log`. trap: `subprocess.run(timeout=)` kills only the direct
+    child; here a timeout or a signal that unwinds this process ends every descendant first."""
+    isolation = {} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **isolation)  # popup-intentional-last-resort: cloud-only script
+    try:
+        return proc.wait(timeout=RUN_TIMEOUT_S if timeout is None else timeout)
+    except BaseException:
+        _kill_tree(proc)
+        raise
 
 
 def _run(argv: list[str], log) -> int:
     log.write(f"\n$ {' '.join(argv)}\n".encode())
     log.flush()
     try:
-        return subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=RUN_TIMEOUT_S).returncode  # popup-intentional-last-resort: cloud-only script
+        return run_tree(argv, log)
     except subprocess.TimeoutExpired:
         log.write(f"timed out after {RUN_TIMEOUT_S:.0f}s\n".encode())
         log.flush()
@@ -206,10 +238,12 @@ def run(keys: list[str], rag_root: str, known: dict[str, str] | None = None) -> 
             status["phase"] = "write_profile"
             write_status(status)
             started = time.monotonic()
-            rc = _run(
-                write_profile_argv(rag_root),
-                log,
-            )
+            with cloud_setup.interpreter_install_lock(RUN_TIMEOUT_S) as held:
+                if held:
+                    rc = _run(write_profile_argv(rag_root), log)
+                else:
+                    log.write(b"write profile not installed: another install held the interpreter throughout\n")
+                    rc = _TIMEOUT_RC
             status["write_profile"] = {"rc": rc, "elapsed_s": round(time.monotonic() - started, 1)}
         status["phase"] = "index"
         for key, entry in status["targets"].items():

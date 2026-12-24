@@ -64,6 +64,7 @@ def _isolate_host_paths(cloud_mod, tmp_path, monkeypatch):
     breaks every engine CLI on the box."""
     monkeypatch.setattr(cloud_mod, "SHIM_DIR", tmp_path / "host-shims")
     monkeypatch.setattr(cloud_mod, "ENGINE_CURRENT_LINK", tmp_path / "host-engine-current")
+    monkeypatch.setattr(cloud_mod, "RETRIEVAL_ENV_LOCK", tmp_path / "interpreter.lock")
 
 
 @pytest.fixture(autouse=True)
@@ -626,6 +627,29 @@ def test_reclaim_uv_cache_clears_via_uv_cache_clean(cloud_mod, monkeypatch, tmp_
     assert "error" not in verdict
 
 
+def test_reclaim_uv_cache_leaves_the_cache_to_a_live_installer(cloud_mod, monkeypatch, tmp_path):
+    cache = tmp_path / "uv-cache"
+    cache.mkdir()
+    monkeypatch.setattr(cloud_mod, "_uv_cache_dir", lambda: cache)
+    monkeypatch.setattr(cloud_mod.shutil, "which", lambda _name: "uv")
+    monkeypatch.setattr(cloud_mod.subprocess, "run", lambda *a, **k: pytest.fail("cleaned under a live installer"))
+    report = cloud_mod.Report()
+    report.rag_install = {"exit_code": 0}
+
+    with cloud_mod.interpreter_install_lock() as held:
+        assert held
+        cloud_mod.reclaim_uv_cache(report)
+
+    assert "installing into the retrieval interpreter" in report.uv_cache_reclaim["skipped"]
+
+
+def test_the_uv_cache_is_reclaimed_before_any_worker_starts(cloud_mod):
+    source = Path(cloud_mod.__file__).read_text(encoding="utf-8")
+    reclaim = source.index('run_step("reclaim uv cache"')
+    assert reclaim < source.index('"start work-target indexing",\n')
+    assert reclaim < source.index('run_step("start UE retrieval install"')
+
+
 def test_reclaim_uv_cache_skips_when_uv_not_on_path(cloud_mod, monkeypatch, tmp_path):
     """No `uv` on PATH is a recorded miss, never a raise -- the pipeline's
     exit-zero contract holds even when the cache cannot be reclaimed."""
@@ -787,7 +811,7 @@ def _scratch_registry(cloud_mod, monkeypatch, tmp_path, *, existing=None, mounte
     monkeypatch.setattr(cloud_mod, "_machine_local_argv", lambda: ["machine-local"])
     monkeypatch.setattr(cloud_mod.subprocess, "run", _run)
     monkeypatch.setattr(cloud_mod, "mounted_sibling_checkouts", lambda: dict(mounted or {}))
-    parent = cloud_mod._temp_layout_module()._disk_backed_parent(temp)
+    parent = cloud_mod._engine_module(cloud_mod._TEMP_LAYOUT_MODULE_REL)._disk_backed_parent(temp)
     return store, calls, parent
 
 
@@ -833,6 +857,27 @@ def test_a_scratch_root_already_set_is_kept(cloud_mod, monkeypatch, tmp_path):
     assert report.machine_local_keys["paths.scratch_root"] == operators
     assert ["machine-local", "set", "paths.scratch_root"] not in [call[:3] for call in calls]
     assert "paths.build_root" in store
+
+
+def test_a_registered_scratch_root_that_was_cleared_is_created_again(cloud_mod, monkeypatch, tmp_path):
+    cleared = tmp_path / "cleared" / "scratch"
+    _scratch_registry(cloud_mod, monkeypatch, tmp_path, existing={"paths.scratch_root": str(cleared)})
+
+    cloud_mod.register_scratch_roots(cloud_mod.Report())
+
+    assert cleared.is_dir()
+
+
+def test_a_scratch_root_that_cannot_be_created_fails_the_step(cloud_mod, monkeypatch, tmp_path):
+    blocked = tmp_path / "a-file"
+    blocked.write_text("", encoding="utf-8")
+    _scratch_registry(cloud_mod, monkeypatch, tmp_path, existing={"paths.scratch_root": str(blocked / "scratch")})
+    report = cloud_mod.Report()
+
+    with pytest.raises(RuntimeError, match="paths.scratch_root"):
+        cloud_mod.register_scratch_roots(report)
+
+    assert Path(report.machine_local_keys["paths.build_root"]).is_dir()
 
 
 def test_a_refused_scratch_root_write_fails_the_step(cloud_mod, monkeypatch, tmp_path):

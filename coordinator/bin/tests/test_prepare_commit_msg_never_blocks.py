@@ -6,7 +6,10 @@ read as an argument; the mirrored tier 0 opens only the head of Markdown."""
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -18,13 +21,20 @@ SID = "12121212-1212-4121-8121-121212121212"
 
 
 @pytest.fixture
-def hook(monkeypatch: pytest.MonkeyPatch):
+def real_hook():
     spec = importlib.util.spec_from_file_location("prepare_commit_msg_hook_never_blocks", _HOOK)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def hook(monkeypatch: pytest.MonkeyPatch, real_hook):
+    module = real_hook
     module.spawned = []
+    module.spawn_kwargs = []
     monkeypatch.setattr(
-        module.subprocess, "run", lambda argv, **_kw: module.spawned.append(list(argv))
+        module.subprocess, "run", lambda argv, **kw: module.spawned.append(list(argv)) or module.spawn_kwargs.append(kw)
     )
     monkeypatch.setattr(module, "_warn_hyphen_range_subject", lambda _path: None)
     return module
@@ -92,8 +102,6 @@ def test_an_abandoned_dispatch_never_writes_the_message(hook, message: Path, mon
 
 
 def test_no_dispatch_budget_left_skips_the_computation(hook, message: Path, monkeypatch, capsys) -> None:
-    import time
-
     calls = []
     monkeypatch.setattr(hook, "_compute_trailer_args", lambda _msg: calls.append(1) or [])
     token = dispatch_abandon.DEADLINE.set(time.monotonic() + dispatch_abandon.REPLY_MARGIN_SECS / 2)
@@ -113,7 +121,7 @@ def test_the_index_argument_reaches_the_staged_set_read(
 
     seen = []
 
-    def _names(git_dir, timeout=None, index_file=None):
+    def _names(git_dir, timeout=None, index_file=None, **_kw):
         seen.append(index_file)
         return ["plan.md"]
 
@@ -149,9 +157,9 @@ def test_mirrored_tier0_reads_only_the_head_of_markdown(hook, tmp_path: Path, mo
 
     def _open(path, *args, **kwargs):
         handle = real_open(path, *args, **kwargs)
-        if str(path) in ("plan.md", "module.py"):
+        if Path(path).name in ("plan.md", "module.py"):
             real_read = handle.read
-            handle = _Reader(handle, lambda size=-1: asked.append((str(path), size)) or real_read(size))
+            handle = _Reader(handle, lambda size=-1: asked.append((Path(path).name, size)) or real_read(size))
         return handle
 
     class _Reader:
@@ -170,3 +178,85 @@ def test_mirrored_tier0_reads_only_the_head_of_markdown(hook, tmp_path: Path, mo
 
     assert hook._resolve_deliverable_id_from_paths(["module.py", "plan.md"]) == "dlv-plan"
     assert asked == [("plan.md", hook._FRONTMATTER_HEAD_BYTES)]
+
+
+def _repo(root: Path, staged: str) -> Path:
+    root.mkdir()
+    for argv in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"],
+                 ["commit", "-q", "--allow-empty", "-m", "base"]):
+        subprocess.run(["git", *argv], cwd=root, check=True, capture_output=True)
+    (root / staged).write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "add", staged], cwd=root, check=True, capture_output=True)
+    return root
+
+
+@pytest.mark.spawns_process
+def test_an_overrun_that_outlives_its_request_reads_its_own_repo_and_saves_nothing(
+    tmp_path: Path, monkeypatch, real_hook
+) -> None:
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_INDEX_FILE", raising=False)
+    mine, other = _repo(tmp_path / "a", "mine.txt"), _repo(tmp_path / "b", "other.txt")
+    (mine / ".git" / "COMMIT_EDITMSG").write_text("subject\n", encoding="utf-8")
+    request_over, finished = threading.Event(), threading.Event()
+    seen: list = []
+
+    def _late(_msg):
+        try:
+            assert request_over.wait(30)
+            seen.append(real_hook._resolve_staged_paths())
+        finally:
+            finished.set()
+        return []
+
+    monkeypatch.setattr(real_hook, "_compute_trailer_args", _late)
+    monkeypatch.setattr(real_hook, "_TRAILER_BUDGET_SECS", 0.05)
+    monkeypatch.chdir(mine)
+    assert real_hook.main([os.path.join(".git", "COMMIT_EDITMSG")]) == 0
+    monkeypatch.chdir(other)
+    request_over.set()
+    assert finished.wait(30)
+
+    assert seen == [["mine.txt"]]
+    for root in (mine, other):
+        assert not list((root / ".git").glob("coordinator-commit-resolution-*"))
+
+
+def test_the_rewrite_gets_only_the_time_left_and_runs_in_its_own_repo(hook, message: Path, monkeypatch) -> None:
+    monkeypatch.setattr(hook, "_compute_trailer_args", lambda _msg: ["--trailer", f"Session-Id: {SID}"])
+    monkeypatch.chdir(message.parent)
+    left = dispatch_abandon.REPLY_MARGIN_SECS + 1.0
+    token = dispatch_abandon.DEADLINE.set(time.monotonic() + left)
+    try:
+        assert hook.main([message.name]) == 0
+    finally:
+        dispatch_abandon.DEADLINE.reset(token)
+
+    assert 0 < hook.spawn_kwargs[0]["timeout"] < left
+    assert hook.spawn_kwargs[0]["cwd"] == str(message.parent)
+    assert hook.spawned[0][-1] == str(message)
+
+
+def test_a_rewrite_with_no_time_left_is_skipped(hook, message: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(hook, "_trailer_args_within_budget", lambda _msg: ["--trailer", f"Session-Id: {SID}"])
+    token = dispatch_abandon.DEADLINE.set(time.monotonic() + dispatch_abandon.REPLY_MARGIN_SECS / 4)
+    try:
+        assert hook.main([str(message)]) == 0
+    finally:
+        dispatch_abandon.DEADLINE.reset(token)
+
+    assert hook.spawned == []
+    assert "without them" in capsys.readouterr().err
+
+
+@pytest.mark.spawns_process
+def test_a_racing_rerun_never_lands_a_trailer_twice(real_hook, message: Path, monkeypatch) -> None:
+    trailers = ["--trailer", f"Session-Id: {SID}", "--trailer", "Co-Authored-By: Claude <noreply@anthropic.com>"]
+    monkeypatch.setattr(real_hook, "_compute_trailer_args", lambda _msg: list(trailers))
+
+    assert real_hook.main([str(message)]) == 0
+    assert real_hook.main([str(message)]) == 0
+
+    text = message.read_text(encoding="utf-8")
+    assert text.count("Session-Id:") == 1
+    assert text.count("Co-Authored-By:") == 1
