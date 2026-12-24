@@ -4,11 +4,11 @@
 Usage:
     rag_work_target_index.py [KEYS] [--may-build KEYS]
                                       # pull; KEYS = "repos.a" or "repos.a,repos.b"
+    rag_work_target_index.py --session-start
+                                      # the SessionStart hook: pull what is missing, wait for it
     rag_work_target_index.py --status # print the readiness file; exit 0 only when ready
 
-KEYS defaults to what `cloud_setup.py` could not finish (`unfinished_keys`), else to the
-session focus variable (`cloud_setup.SESSION_FOCUS_ENV`), read here because a session runs
-this with its own environment. Each key resolves to a
+KEYS defaults to every repo still owed an index (`unfinished_keys`). Each key resolves to a
 mounted checkout by the fleet `repos.<name>` convention.
 
 Per target: pull the repo's published index and register the root, with the packages the read
@@ -18,16 +18,25 @@ with a local build. Only a repo that publishes no index at all, and that `--may-
 example-retrieval-repo's `write` profile. That is bulk transfer: `cloud_setup.py` only ever
 starts this script detached.
 
+`--session-start` runs before the session's first turn, the first moment with GitHub access.
+It ends by SESSION_START_LIMIT_S, exits 0 whatever happens, says nothing when nothing is
+missing, and never builds. Runs take turns: the second finds the first one's work done.
+
 Cloud-only: refuses to run off a cloud host, so a local install is never touched.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -68,10 +77,52 @@ def read_status(path: Path | None = None) -> dict | None:
         return None
 
 
+def _alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except (TypeError, ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def unfinished_keys() -> list[str]:
-    """Every repo the readiness file records as failed: boot's pulls run without GitHub credentials."""
+    """Every repo still owed an index: recorded as anything but settled, or mounted and unrecorded.
+
+    A repo another live run is building is not owed; one whose run died is.
+    """
     targets = (read_status() or {}).get("targets") or {}
-    return [key for key, entry in targets.items() if entry.get("state") == "failed"]
+    settled = {"ready", cloud_setup.INDEX_NOT_PUBLISHED}
+    owed = [
+        key for key, entry in targets.items()
+        if entry.get("state") not in settled and not (entry.get("state") == "indexing" and _alive(entry.get("pid")))
+    ]
+    recorded = {entry.get("root") for entry in targets.values()}
+    return owed + [
+        key for key, root in cloud_setup.mounted_sibling_checkouts().items()
+        if key not in targets and str(root) not in recorded and cloud_setup._github_owner_repo(root)
+    ]
+
+
+@contextlib.contextmanager
+def _exclusive(name: str = "pull"):
+    """Hold the `name` lock, or yield False once `_time_left()` is spent waiting for it."""
+    import fcntl
+
+    path = STATUS_PATH.with_suffix(f".{name}.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as handle:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not _time_left():
+                    yield False
+                    return
+                time.sleep(0.2)
+        yield True
 
 
 def write_status(status: dict, path: Path | None = None) -> None:
@@ -83,7 +134,7 @@ def write_status(status: dict, path: Path | None = None) -> None:
         status["verdict"] = "no_targets"
     elif states <= {"ready", cloud_setup.INDEX_NOT_PUBLISHED}:
         status["verdict"] = "ready"
-    elif states & {"queued", "indexing"} or status.get("phase") == "write_profile":
+    elif states & {"queued", "indexing"}:
         status["verdict"] = "indexing"
     else:
         status["verdict"] = "not_ready"
@@ -112,25 +163,43 @@ PROBE_TIMEOUT_S = 30.0
 _TIMEOUT_RC = 124
 
 
+#: Whole-hook ceiling. Three repos land in about 45 s; the settings.json timeout sits above this.
+SESSION_START_LIMIT_S = 100.0
+GITHUB_PROBE_S = 5.0
+
+#: `time.monotonic()` by which a `--session-start` run must be done; None for every other run.
+_deadline: float | None = None
+
+
+def _time_left() -> float:
+    return RUN_TIMEOUT_S if _deadline is None else max(0.0, min(RUN_TIMEOUT_S, _deadline - time.monotonic()))
+
+
 def _run(argv: list[str], log) -> int:
+    limit = _time_left()
+    if not limit:
+        log.write(b"not run: the session-start time limit was spent\n")
+        log.flush()
+        return _TIMEOUT_RC
     log.write(f"\n$ {' '.join(argv)}\n".encode())
     log.flush()
     try:
-        return subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=RUN_TIMEOUT_S).returncode  # popup-intentional-last-resort: cloud-only script
+        return subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=limit).returncode  # popup-intentional-last-resort: cloud-only script
     except subprocess.TimeoutExpired:
-        log.write(f"timed out after {RUN_TIMEOUT_S:.0f}s\n".encode())
+        log.write(f"timed out after {limit:.0f}s\n".encode())
         log.flush()
         return _TIMEOUT_RC
 
 
 def _run_captured(argv: list[str], log) -> tuple[int, str]:
-    """`_run`, also returning what the command wrote to `log`."""
+    """`_run`, also returning the command's output. Its own file: pulls share `log` in parallel."""
+    with tempfile.TemporaryFile() as own:
+        rc = _run(argv, own)
+        own.seek(0)
+        output = own.read()
+    log.write(output)
     log.flush()
-    start = os.path.getsize(log.name)
-    rc = _run(argv, log)
-    with open(log.name, "rb") as written:
-        written.seek(start)
-        return rc, written.read().decode("utf-8", "replace")
+    return rc, output.decode("utf-8", "replace")
 
 
 #: Attempts at the pull, and the wait between them.
@@ -149,7 +218,7 @@ def pull_index(cli: str, root: str, log, *, replace: bool = False, sleep=time.sl
         return {"state": cloud_setup.INDEX_NOT_PUBLISHED, "reason": "the checkout has no GitHub origin"}
     argv = cloud_setup.pull_index_argv(cli, root, owner_repo, replace=replace)
     outcome: dict = {}
-    for attempt in range(BUNDLE_PULL_ATTEMPTS):
+    for attempt in range(BUNDLE_PULL_ATTEMPTS if _deadline is None else 1):
         if attempt:
             sleep(BUNDLE_PULL_RETRY_S)
         rc, output = _run_captured(argv, log)
@@ -204,7 +273,6 @@ def _ensure_write_profile(rag_root: str, status: dict, log) -> bool:
         if not _write_profile_missing():
             return True
         status["phase"] = "write_profile"
-        write_status(status)
         started = time.monotonic()
         rc = _run(write_profile_argv(rag_root), log)
         status["write_profile"] = {"rc": rc, "elapsed_s": round(time.monotonic() - started, 1)}
@@ -224,45 +292,93 @@ def _build_locally(cli: str, rag_root: str, entry: dict, status: dict, log) -> N
         entry["reason"] = f"no published index, and the local build exited {rc}; see log"
 
 
-def run(keys: list[str], rag_root: str, known: dict[str, str] | None = None,
-        may_build: list[str] | None = None) -> dict:
-    """Finish `keys`, keeping what the readiness file already says about every other repo."""
-    may_build = keys if may_build is None else may_build
-    status = initial_status(resolve_roots(keys, known), rag_root)
-    boot_failed = set(unfinished_keys())
-    others = ((read_status() or {}).get("targets") or {}).items()
-    status["targets"].update({key: entry for key, entry in others if key not in status["targets"]})
-    status["pid"] = os.getpid()
-    status["phase"] = "index"
-    write_status(status)
+def _save(status: dict, keys: list[str]) -> None:
+    """Write `keys`' entries, taking every other repo's from the file: a build can outlast another run's pulls."""
+    with _exclusive("status"):
+        others = (read_status() or {}).get("targets") or {}
+        status["targets"] = {**others, **{key: status["targets"][key] for key in keys}}
+        write_status(status)
+
+
+def run(keys, rag_root: str, known: dict[str, str] | None = None,
+        may_build: list[str] | None = None) -> dict | None:
+    """Finish `keys` (a list, or a callable read once this run holds the lock).
+
+    Pulls run side by side; registering does not, since it writes one shared registry. A build
+    runs last, after the lock is released, so it never holds up another run's pulls. None when
+    the lock could not be had in time.
+    """
     cli = str(Path(rag_root) / f"{cloud_setup.RETRIEVAL_MODULE_PREFIX}_cli.py")
     with open(LOG_PATH, "ab") as log:
-        for key in keys:
-            entry = status["targets"][key]
-            if entry["state"] != "queued":
-                continue
-            entry["state"] = "indexing"
-            write_status(status)
+        with _exclusive() as held:
+            if not held:
+                return None
+            keys = keys() if callable(keys) else keys
+            may_build = keys if may_build is None else may_build
+            boot_failed = set(unfinished_keys())
+            status = {**initial_status(resolve_roots(keys, known), rag_root), "pid": os.getpid(), "phase": "index"}
+            queued = [key for key in keys if status["targets"][key]["state"] == "queued"]
+            for key in queued:
+                status["targets"][key].update(state="indexing", pid=os.getpid())
+            _save(status, keys)
             started = time.monotonic()
-            outcome = pull_index(cli, entry["root"], log, replace=key in boot_failed)
-            if outcome["state"] == cloud_setup.INDEX_NOT_PUBLISHED and key in may_build:
-                rc = _run(cloud_setup.register_index_argv(cli, entry["root"]), log)
-                if rc == 0:
-                    _build_locally(cli, rag_root, entry, status, log)
-                else:
-                    entry.update(state="failed", reason=f"registering the root exited {rc}; see log")
-            else:
-                entry.update(outcome)
-                if outcome["state"] == cloud_setup.INDEX_READY:
-                    entry["source"] = "bundle"
-                    rc = _run(cloud_setup.register_index_argv(cli, entry["root"]), log)
-                    if rc != 0:
-                        entry.update(state="failed", reason=f"the index landed but registering the root exited {rc}; see log")
-            entry["elapsed_s"] = round(time.monotonic() - started, 1)
-            write_status(status)
+            to_build = []
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                pulls = {
+                    key: pool.submit(pull_index, cli, status["targets"][key]["root"], log, replace=key in boot_failed)
+                    for key in queued
+                }
+                for key in queued:
+                    entry = status["targets"][key]
+                    outcome = pulls[key].result()
+                    build = outcome["state"] == cloud_setup.INDEX_NOT_PUBLISHED and key in may_build
+                    if build or outcome["state"] == cloud_setup.INDEX_READY:
+                        rc = _run(cloud_setup.register_index_argv(cli, entry["root"]), log)
+                        if rc != 0:
+                            outcome = {"state": "failed", "reason": f"registering the root exited {rc}; see log"}
+                        elif build:
+                            to_build.append(key)
+                            continue
+                        else:
+                            outcome["source"] = "bundle"
+                    entry.update(outcome, elapsed_s=round(time.monotonic() - started, 1))
+                    _save(status, keys)
+        for key in to_build:
+            started = time.monotonic()
+            _build_locally(cli, rag_root, status["targets"][key], status, log)
+            status["targets"][key]["elapsed_s"] = round(time.monotonic() - started, 1)
+            _save(status, keys)
         status["phase"] = "done"
-        write_status(status)
+        _save(status, keys)
     return status
+
+
+def _github_answers() -> bool:
+    try:
+        urllib.request.urlopen("https://api.github.com/", timeout=GITHUB_PROBE_S).close()
+    except urllib.error.HTTPError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def session_start(rag_root: str) -> str:
+    """Land what is missing; the line the session is shown, or "" when there is nothing to say."""
+    global _deadline
+    if not unfinished_keys():
+        return ""
+    _deadline = time.monotonic() + SESSION_START_LIMIT_S
+    retry = f"run `{sys.executable} {Path(__file__).resolve()}` to try again"
+    if not _github_answers():
+        return f"project index: not downloaded, GitHub did not answer; {retry}."
+    if run(unfinished_keys, rag_root, may_build=[]) is None:
+        return "project index: another run is still downloading it; check with --status."
+    targets = (read_status() or {}).get("targets") or {}
+    ready = [key for key, entry in targets.items() if entry.get("state") == "ready"]
+    failed = [f"{key} ({entry.get('reason')})" for key, entry in targets.items() if entry.get("state") == "failed"]
+    said = f"project index: ready for {', '.join(ready) or 'no repo'}"
+    return f"{said}; failed for {'; '.join(failed)}; {retry}." if failed else f"{said}."
 
 
 def main(argv: list[str]) -> int:
@@ -274,22 +390,31 @@ def main(argv: list[str]) -> int:
     if not ok:
         print(f"[rag_work_target_index] refusing: {reason}")
         return 2
+    if argv[:1] == ["--session-start"]:
+        try:
+            rag_root = cloud_setup.locate_existing_checkout(cloud_setup.RETRIEVAL_REPO_SLUG)
+            said = session_start(str(rag_root)) if rag_root else ""
+        except Exception as exc:  # noqa: BLE001 — a hook never fails the session it starts
+            said = f"project index: the download step failed ({type(exc).__name__}: {exc})."
+        if said:
+            print(said)
+        return 0
     may_build = None
     if "--may-build" in argv:
         at = argv.index("--may-build")
         may_build = parse_targets(argv[at + 1] if at + 1 < len(argv) else "")
         argv = argv[:at] + argv[at + 2:]
-    if argv:
-        keys = parse_targets(argv[0])
-    else:
-        focus = parse_targets(os.environ.get(cloud_setup.SESSION_FOCUS_ENV))
-        keys = unfinished_keys() or focus
-        may_build = focus if may_build is None else may_build
     rag_root = cloud_setup.locate_existing_checkout(cloud_setup.RETRIEVAL_REPO_SLUG)
-    if not keys or rag_root is None:
-        print("[rag_work_target_index] nothing to do: no target keys, or no example-retrieval-repo checkout")
+    if rag_root is None:
+        print("[rag_work_target_index] nothing to do: no example-retrieval-repo checkout")
         return 2
+    keys = parse_targets(argv[0]) if argv else unfinished_keys
+    if not argv and may_build is None:
+        may_build = parse_targets(os.environ.get(cloud_setup.SESSION_FOCUS_ENV))
     status = run(keys, str(rag_root), may_build=may_build)
+    if status is None:
+        print("[rag_work_target_index] another run held the lock for too long; check with --status")
+        return 1
     print(json.dumps(status, indent=2))
     return 0 if status["verdict"] == "ready" else 1
 

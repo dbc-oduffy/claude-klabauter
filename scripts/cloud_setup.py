@@ -449,6 +449,7 @@ class Report:
     #: The headersHelper this run armed: the helper path and the daemon-start
     #: argv baked into it. See `arm_retrieval_connect_helper`.
     connect_helper: dict | None = None
+    index_hook: dict | None = None
     #: Verdict of the stale-pytest-tree reaper (claude-klabauter#27): which
     #: `pytest-of-*` trees under the system temp dir were removed vs. left
     #: alone as too young, and the bytes freed.
@@ -3453,8 +3454,8 @@ def land_example_retrieval_repo_repo_bundle(report: Report) -> None:
     One failure does not stop the loop. Each repo's outcome is recorded
     individually (`pull_outcome`), and the step raises at the end naming every
     repo whose published index did not land. A repo that publishes none is
-    recorded as that and fails nothing. A session's first `rag_work_target_index.py`
-    run retries the failures; it never answers one with a local build.
+    recorded as that and fails nothing. The session-start hook
+    (`register_index_hook`) retries the failures; it never answers one with a local build.
 
     external-constraint: a cloud setup script has no GitHub credentials (only the
     session's tool shells get them), so a private repo's pull fails here with a 403.
@@ -4293,10 +4294,10 @@ def _readiness_section(script: Path | None) -> str:
         )
     return (
         "## Retrieval readiness\n\n"
-        f"At session start run `python3 {script.as_posix()} --status` (exit 0 = ready). Verdict `not_ready`: "
-        "run the same script with no arguments before any code question. It downloads each published index "
-        "setup could not (setup has no GitHub credentials; your shell does), in about a minute. Never fall "
-        "back to grep without saying so.\n\n"
+        f"At session start run `python3 {script.as_posix()} --status` (exit 0 = ready). A SessionStart hook "
+        "has already tried to download every published index. Verdict `not_ready`: run the same script with no "
+        "arguments before any code question; it tries again, in about a minute. Never fall back to grep "
+        "without saying so.\n\n"
     )
 
 
@@ -4689,6 +4690,47 @@ def pin_hook_interpreter(report: Report) -> None:
         verdict["rewritten"][str(path)] = count
 
 
+def _add_session_start_hook(marker: str, hook: dict, matcher: str | None = None) -> bool:
+    """Merge one SessionStart hook into `settings.json`; False when `marker` already names one."""
+    settings_path = _claude_home() / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.is_file() else {}
+    groups = settings.setdefault("hooks", {}).setdefault("SessionStart", [])
+    if any(
+        marker in str(h.get("command", ""))
+        for g in groups
+        if isinstance(g, dict)
+        for h in g.get("hooks", [])
+        if isinstance(h, dict)
+    ):
+        return False
+    groups.append({**({"matcher": matcher} if matcher else {}), "hooks": [hook]})
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(settings_path, settings)
+    return True
+
+
+#: Above the worker's own SESSION_START_LIMIT_S, so the worker ends itself and records why.
+INDEX_HOOK_TIMEOUT_S = 120
+
+
+def register_index_hook(report: Report) -> None:
+    """Have the session land, before its first turn, every published index setup could not.
+
+    external-constraint: a setup script has no GitHub credentials; a running session has.
+    """
+    script = None if retrieval_half_skipped(report) else work_target_script(report)
+    if script is None:
+        report.index_hook = {"skipped": "no retrieval half, or no worker on disk"}
+        return
+    command = f"{shlex.quote(_absolute_python3())} {shlex.quote(str(script))} --session-start"
+    added = _add_session_start_hook(
+        WORK_TARGET_SCRIPT,
+        {"type": "command", "command": command, "timeout": INDEX_HOOK_TIMEOUT_S},
+        matcher="startup|resume",
+    )
+    report.index_hook = {"command": command, "already_registered": not added}
+
+
 def register_path_probe_hook(report: Report) -> None:
     """Add the SessionStart PATH-placeholder probe to `settings.json` hooks.
 
@@ -4697,21 +4739,8 @@ def register_path_probe_hook(report: Report) -> None:
     """
     probe = ENGINE_CURRENT_LINK.joinpath(*PATH_PROBE_REL)
     command = f"{shlex.quote(_absolute_python3())} {shlex.quote(str(probe))}"
-    settings_path = _claude_home() / "settings.json"
-    settings = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.is_file() else {}
-    groups = settings.setdefault("hooks", {}).setdefault("SessionStart", [])
-    already = any(
-        PATH_PROBE_REL[-1] in str(h.get("command", ""))
-        for g in groups
-        if isinstance(g, dict)
-        for h in g.get("hooks", [])
-        if isinstance(h, dict)
-    )
-    if not already:
-        groups.append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(settings_path, settings)
-    report.path_probe = {"command": command, "already_registered": already}
+    added = _add_session_start_hook(PATH_PROBE_REL[-1], {"type": "command", "command": command, "timeout": 10})
+    report.path_probe = {"command": command, "already_registered": not added}
 
 
 STOP_HOOK_SCRIPT = "stop-hook-git-check.sh"
@@ -5042,6 +5071,7 @@ def main(argv: "list[str] | None" = None) -> int:
     )
     # Directly after the one step that fills the cache, so no later step runs
     # on a volume still carrying it.
+    run_step("register index session-start hook", lambda: register_index_hook(report), report)
     run_step("reclaim uv cache", lambda: reclaim_uv_cache(report), report)
     run_step("arm retrieval connect helper", lambda: arm_retrieval_connect_helper(report), report)
     run_step("verify MCP registration", lambda: verify_mcp_registration(report), report)
