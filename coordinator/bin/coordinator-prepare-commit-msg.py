@@ -190,7 +190,20 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
+
+# trap: a hook served by the warm engine does not inherit git's environment, so the index git
+# named (a pathspec commit's temporary one) reaches this file as an argument from its wrapper.
+_INDEX_ARG = "--git-index-file="
+_index_file = ""
+
+# invariant: mirrors coordinator_core.git.commit_trailers' tier-0 bounds.
+_ARTIFACT_SUFFIXES = (".md",)
+_FRONTMATTER_HEAD_BYTES = 64 * 1024
+_TIER0_MAX_ARTIFACTS = 32
+
+_TRAILER_BUDGET_SECS = 15.0
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -470,7 +483,11 @@ def _resolve_staged_paths(timeout: float = 10.0) -> "list | None":
     try:
         from coordinator_core.hooks import commit_resolution
 
-        return [p for p in commit_resolution.names(git_dir, timeout) if p.strip()]
+        return [
+            p
+            for p in commit_resolution.names(git_dir, timeout, _index_file or None)
+            if p.strip()
+        ]
     except Exception as exc:
         sys.stderr.write(
             "coordinator-prepare-commit-msg: staged-path derivation failed "
@@ -531,7 +548,8 @@ def _resolve_deliverable_id_from_paths(
     carrying a claim only from a different session are dropped from
     consideration entirely, as if they had no ``deliverable_id``.
     """
-    if not paths:
+    paths = [p for p in paths or () if str(p).lower().endswith(_ARTIFACT_SUFFIXES)]
+    if not paths or len(paths) > _TIER0_MAX_ARTIFACTS:
         return ""
 
     claude_klabauter_root = _ensure_claude_klabauter_on_syspath()
@@ -555,8 +573,8 @@ def _resolve_deliverable_id_from_paths(
     found = {}
     for rel_path in paths:
         try:
-            with open(rel_path, encoding="utf-8") as fh:
-                text = fh.read()
+            with open(rel_path, "rb") as fh:
+                text = fh.read(_FRONTMATTER_HEAD_BYTES).decode("utf-8", errors="replace")
         except Exception:
             continue
         split = split_frontmatter(text)
@@ -979,13 +997,20 @@ def _resolve_operator(git_dir: str) -> str:
     return value
 
 
-def main(argv: list) -> int:
-    commit_msg_file = argv[0] if argv else ""
-    if not commit_msg_file or not os.path.isfile(commit_msg_file):
-        return 0
+def _dispatch_abandon():
+    return sys.modules.get("coordinator_core.dispatch_abandon")
 
-    _warn_hyphen_range_subject(commit_msg_file)
 
+def _trailer_budget_secs() -> float:
+    budget = _TRAILER_BUDGET_SECS
+    abandon = _dispatch_abandon()
+    left = abandon.remaining() if abandon is not None else None
+    if left is not None:
+        budget = min(budget, left - abandon.REPLY_MARGIN_SECS)
+    return budget
+
+
+def _compute_trailer_args(commit_msg_file: str) -> list:
     git_dir = _resolve_git_dir()
     session_id = _resolve_session_id(git_dir)
     # Provider attribution is independent of session-id availability.
@@ -995,7 +1020,59 @@ def main(argv: list) -> int:
     trailer_args = _engine_trailer_args(commit_msg_file, git_dir)
     if trailer_args is None:
         trailer_args = _mirrored_trailer_args(commit_msg_file, git_dir, session_id)
+    return trailer_args
+
+
+def _trailer_args_within_budget(commit_msg_file: str) -> "list | None":
+    """The trailer arguments, or `None` when computing them outlived the budget.
+    The computation only reads, so an overrun is left to finish on its daemon thread."""
+    import contextvars
+
+    budget = _trailer_budget_secs()
+    if budget <= 0:
+        return None
+    box: list = []
+    context = contextvars.copy_context()
+
+    def _work() -> None:
+        try:
+            box.append(context.run(_compute_trailer_args, commit_msg_file))
+        except Exception:
+            box.append([])
+
+    worker = threading.Thread(target=_work, daemon=True, name="prepare-commit-msg-trailers")
+    worker.start()
+    worker.join(budget)
+    return box[0] if box else None
+
+
+def main(argv: list) -> int:
+    global _index_file
+    _index_file = next(
+        (arg[len(_INDEX_ARG):] for arg in argv if arg.startswith(_INDEX_ARG)), ""
+    )
+    argv = [arg for arg in argv if not arg.startswith(_INDEX_ARG)]
+    commit_msg_file = argv[0] if argv else ""
+    if not commit_msg_file or not os.path.isfile(commit_msg_file):
+        return 0
+
+    _warn_hyphen_range_subject(commit_msg_file)
+
+    trailer_args = _trailer_args_within_budget(commit_msg_file)
+    if trailer_args is None:
+        sys.stderr.write(
+            "coordinator-prepare-commit-msg: trailer computation did not finish in "
+            "time; the commit proceeds without its Session-Id / Deliverable-Id / "
+            "attribution trailers.\n"
+        )
+        return 0
     if not trailer_args:
+        return 0
+
+    abandon = _dispatch_abandon()
+    if abandon is not None and abandon.is_abandoned():
+        # invariant: a request the dispatcher gave up on never writes the message file,
+        # which by now may belong to a later commit.
         return 0
 
     try:

@@ -81,6 +81,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 from typing import List, Optional, Sequence, Union
@@ -656,8 +657,7 @@ def _resolve_deliverable_id_from_claimed_plan(cwd: Union[str, Path]) -> str:
         return ""
 
     try:
-        with open(Path(cwd) / plan_path, encoding="utf-8") as fh:
-            text = fh.read()
+        text = _read_frontmatter_head(Path(cwd) / plan_path)
     except Exception:
         return ""
 
@@ -670,6 +670,21 @@ def _resolve_deliverable_id_from_claimed_plan(cwd: Union[str, Path]) -> str:
         if cleaned and cleaned.lower() not in ("none", "null", "~"):
             return cleaned
     return ""
+
+
+# invariant: a frontmatter field is read from the head of its file, never the whole file.
+_FRONTMATTER_HEAD_BYTES = 64 * 1024
+# invariant: the artifacts that carry `deliverable_id` (handoffs, plans, memos) are Markdown;
+# tier 0 opens nothing else a commit names.
+_ARTIFACT_SUFFIXES = (".md",)
+# invariant: past this many candidate artifacts tier 0 omits; a subset could hide a divergence.
+_TIER0_MAX_ARTIFACTS = 32
+_DELIVERABLE_ID_BUDGET_SECS = 5.0
+
+
+def _read_frontmatter_head(full_path: Union[str, Path]) -> str:
+    with open(full_path, "rb") as fh:
+        return fh.read(_FRONTMATTER_HEAD_BYTES).decode("utf-8", errors="replace")
 
 
 def _read_deliverable_id_from_frontmatter(full_path: Union[str, Path]) -> str:
@@ -692,8 +707,7 @@ def _read_deliverable_id_from_frontmatter(full_path: Union[str, Path]) -> str:
     )
 
     try:
-        with open(full_path, encoding="utf-8") as fh:
-            text = fh.read()
+        text = _read_frontmatter_head(full_path)
     except Exception:
         return ""
 
@@ -754,8 +768,12 @@ def _resolve_deliverable_id_from_paths(
     pre-gate behaviour); omitting `session_id` skips the gate. `git_dir` is
     forwarded as `resolve_claim_state`'s `common_dir`; empty means the lookup
     resolves it itself.
+
+    Only Markdown paths are opened, and only their head is read. More than
+    `_TIER0_MAX_ARTIFACTS` of them is the divergent case: omit.
     """
-    if not paths:
+    paths = [p for p in paths or () if str(p).lower().endswith(_ARTIFACT_SUFFIXES)]
+    if not paths or len(paths) > _TIER0_MAX_ARTIFACTS:
         return ""
 
     resolve_claim_state = None
@@ -815,6 +833,42 @@ def resolve_deliverable_id_from_live_run(
         return live_run_deliverable_id(Path(cwd), session_id, paths)
     except Exception:
         return ""
+
+
+def _deliverable_id_within_budget(
+    git_dir: str,
+    session_id: str,
+    cwd: Union[str, Path],
+    paths: Optional[Sequence[str]] = None,
+) -> str:
+    """`_resolve_deliverable_id` under a wall-clock budget. An overrun omits the
+    trailer and says so; while that overrun is still running, later calls for
+    the same repo omit at once instead of queueing behind it."""
+    import contextvars
+
+    from coordinator_core import dispatch_abandon
+    from coordinator_core.bounded_io import run_bounded
+
+    budget = _DELIVERABLE_ID_BUDGET_SECS
+    left = dispatch_abandon.remaining()
+    if left is not None:
+        budget = min(budget, left - dispatch_abandon.REPLY_MARGIN_SECS)
+    context = contextvars.copy_context()
+    resolved = None
+    if budget > 0:
+        resolved = run_bounded(
+            f"deliverable-id:{git_dir or cwd}",
+            lambda: context.run(_resolve_deliverable_id, git_dir, session_id, cwd, paths),
+            deadline=budget,
+            default=None,
+        )
+    if resolved is None:
+        sys.stderr.write(
+            "coordinator: Deliverable-Id resolution did not finish in time; the commit "
+            "proceeds without a Deliverable-Id trailer. Add one by hand to set it.\n"
+        )
+        return ""
+    return resolved
 
 
 def _resolve_deliverable_id(
@@ -1391,7 +1445,7 @@ def compute_missing_trailer_args(
         if need_session_id:
             trailer_args += ["--trailer", f"Session-Id: {session_id}"]
         if need_deliverable_id:
-            deliverable_id = _resolve_deliverable_id(git_dir, session_id, cwd, paths)
+            deliverable_id = _deliverable_id_within_budget(git_dir, session_id, cwd, paths)
             if deliverable_id:
                 trailer_args += ["--trailer", f"Deliverable-Id: {deliverable_id}"]
 

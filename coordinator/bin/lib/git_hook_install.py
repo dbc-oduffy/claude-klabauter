@@ -512,7 +512,11 @@ def _resolve_klabauter_bin_sh(script_name: str) -> Optional[str]:
 # Gen 19: a provider/vendor identity without a session id still reaches
 # provider attribution. Native Codex thread ids follow SESSION_ENV_PRECEDENCE;
 # human commits remain untouched and Claude Code still requires its session id.
-_HOOK_GEN_STAMP = 19
+#
+# Gen 20: prepare-commit-msg is advisory. A forwarder or interpreter that exits
+# non-zero no longer aborts the commit, and the index git names reaches the
+# hook as an argument because the warm engine does not inherit git's environment.
+_HOOK_GEN_STAMP = 20
 
 
 def _hook_gen_stamp_line() -> str:
@@ -559,6 +563,11 @@ _NATIVE_PROBE_DEF = (
 )
 
 
+# trap: `${VAR:+word}` adds the argument only when git exported an index; the hook
+# strips it before reading its positional arguments.
+_INDEX_ARG_SH = '${GIT_INDEX_FILE:+"--git-index-file=$GIT_INDEX_FILE"}'
+
+
 _CACHE_ROOT_PROBE = (
     '_cb=""; for _d in "$HOME"/.claude/plugins/cache/coordinator-claude/coordinator/*/bin; '
     'do [ -d "$_d" ] && _cb="$_d"; done\n'
@@ -573,8 +582,14 @@ def _shim_body(
     skip_env: Optional[str] = None,
     skip_if_all_unset: tuple = (),
     registry: Optional[Mapping[str, object]] = None,
+    advisory: bool = False,
 ) -> str:
     """Canonical fresh-install / self-heal shim body for a hook that runs one target.
+
+    `advisory` marks a hook whose exit status is never a verdict: a native
+    forwarder that exits non-zero is reported and the chain falls through to
+    the interpreter rungs instead of ending the hook with that status. The
+    caller's `invoke_line` owns the final exit.
 
     `skip_if_all_unset` is `skip_env`'s OPPOSITE POLARITY and exists for the
     no-session backstop: presence of the named vars means there IS work to do,
@@ -695,6 +710,13 @@ def _shim_body(
         if skip_if_all_unset
         else ""
     )
+    forward = (
+        '{ "$_fwd" "$@" ' + _INDEX_ARG_SH + ' && exit 0; echo "[coordinator] NOTICE: '
+        f'{script_name} forwarder exited $?; retrying in-process, the commit is not '
+        'blocked" 1>&2; }'
+        if advisory
+        else 'exec "$_fwd" "$@"'
+    )
     return (
         "#!/bin/sh\n"
         f"# coordinator {script_name} hook — installed by git_hook_install.\n"
@@ -752,11 +774,11 @@ def _shim_body(
         # Running it through an interpreter is a category error, so exec it
         # directly and never enter the interpreter chain at all.
         f'_fwd="{settings_home_script}.exe"\n'
-        '[ -f "$_fwd" ] && exec "$_fwd" "$@"\n'
+        f'[ -f "$_fwd" ] && {forward}\n'
         # name, with no extension to test. See `_NATIVE_PROBE_DEF`.
         + _NATIVE_PROBE_DEF
         + f'_fwd="{settings_home_script}"\n'
-        '_native "$_fwd" && exec "$_fwd" "$@"\n'
+        f'_native "$_fwd" && {forward}\n'
         f'SCRIPT="{settings_home_script}"\n'
         '_s0="$SCRIPT"\n'
         + _CACHE_ROOT_PROBE
@@ -821,6 +843,7 @@ def _append_block(
     invoke_expr: str,
     bin_dir: str = "",
     registry: Optional[Mapping[str, object]] = None,
+    forward_args: str = "",
 ) -> str:
     fallback = _sh_path(os.path.join("$HOME", _MARKETPLACE_SUFFIX, script_name))
     coord_bin_sh = _sh_path(coord_bin)
@@ -866,7 +889,7 @@ def _append_block(
         + f'_fwd="{settings_home_script}.exe"\n'
         f'[ -f "$_fwd" ] || {{ _native "{settings_home_script}" && '
         f'_fwd="{settings_home_script}"; }}\n'
-        'if [ -f "$_fwd" ]; then "$_fwd" "$@"; else\n'
+        'if [ -f "$_fwd" ]; then "$_fwd" "$@"' + (f" {forward_args}" if forward_args else "") + '; else\n'
         + baked_python_lines("_PY") + "\n"
         f'_T="{settings_home_script}"\n'
         '_t0="$_T"\n'
@@ -1281,7 +1304,11 @@ def ensure_prepare_commit_msg_hook(
     )
     script = "coordinator-prepare-commit-msg"
     header = "coordinator Session-Id trailer injection"
-    invoke = 'exec "$_PY" "$SCRIPT" "$@"'
+    invoke = (
+        f'"$_PY" "$SCRIPT" "$@" {_INDEX_ARG_SH} || echo "[coordinator] NOTICE: '
+        f'{script} exited $?; the commit proceeds without its optional trailers" 1>&2\n'
+        "exit 0"
+    )
     fresh = _shim_body(
         coord_bin,
         script,
@@ -1290,15 +1317,17 @@ def ensure_prepare_commit_msg_hook(
         skip_env="COORDINATOR_TRAILERS_ALREADY_APPLIED",
         skip_if_all_unset=SESSION_ENV_PRECEDENCE,
         registry=registry,
+        advisory=True,
     )
     _start_marker, end_marker = _append_markers(header)
     append = _append_block(
         coord_bin,
         script,
         header,
-        '"$_PY" "$_T" "$@"',
+        f'"$_PY" "$_T" "$@" {_INDEX_ARG_SH}',
         bin_dir=bin_dir,
         registry=registry,
+        forward_args=_INDEX_ARG_SH,
     ) + f" || true\n{end_marker}"
     return _ensure_hook(
         bin_dir,
