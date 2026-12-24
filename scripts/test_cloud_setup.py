@@ -64,6 +64,7 @@ def _isolate_host_paths(cloud_mod, tmp_path, monkeypatch):
     breaks every engine CLI on the box."""
     monkeypatch.setattr(cloud_mod, "SHIM_DIR", tmp_path / "host-shims")
     monkeypatch.setattr(cloud_mod, "ENGINE_CURRENT_LINK", tmp_path / "host-engine-current")
+    monkeypatch.setattr(cloud_mod, "DEFAULT_SETTINGS_HOME_LINK", tmp_path / "host-default-settings-home")
 
 
 @pytest.fixture(autouse=True)
