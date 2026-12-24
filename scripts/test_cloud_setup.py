@@ -826,6 +826,14 @@ def test_the_worker_pulls_again_after_a_failure_and_reads_its_own_attempts_repor
     assert not answers
 
 
+def test_a_pull_that_hung_is_not_waited_on_again(worker_mod, monkeypatch, tmp_path):
+    runs = []
+    monkeypatch.setattr(worker_mod, "_run", lambda argv, log: runs.append(argv) or worker_mod._TIMEOUT_RC)
+    with open(tmp_path / "worker.log", "ab") as log:
+        assert worker_mod.pull_index("cli", str(tmp_path / "a"), log, sleep=lambda s: None)["state"] == "failed"
+    assert len(runs) == 1
+
+
 def test_only_a_repo_boot_left_without_an_index_is_replaced(worker_mod, monkeypatch, tmp_path):
     root = str(tmp_path)
     worker_mod.write_status({"targets": {"repos.a": {"root": root, "state": "failed"}, "repos.b": {"root": root, "state": "ready"}}})

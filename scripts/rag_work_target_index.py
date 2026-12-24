@@ -223,7 +223,8 @@ def pull_index(cli: str, root: str, log, *, replace: bool = False, sleep=time.sl
             sleep(BUNDLE_PULL_RETRY_S)
         rc, output = _run_captured(argv, log)
         outcome = cloud_setup.pull_outcome(rc, output)
-        if outcome["state"] != cloud_setup.INDEX_FAILED:
+        # trap: a pull that hung once is not waited on again.
+        if outcome["state"] != cloud_setup.INDEX_FAILED or rc == _TIMEOUT_RC:
             break
     return outcome
 
