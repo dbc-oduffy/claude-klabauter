@@ -4,6 +4,9 @@
 Usage:
     rag_work_target_index.py [KEYS] [--may-build KEYS]
                                       # pull; KEYS = "repos.a" or "repos.a,repos.b"
+    rag_work_target_index.py --within SECONDS
+                                      # before launch: one pull per unfinished repo, no build,
+                                      # done by the deadline
     rag_work_target_index.py --status # print the readiness file; exit 0 only when ready
 
 KEYS defaults to what `cloud_setup.py` could not finish (`unfinished_keys`), else to the
@@ -17,6 +20,9 @@ with a local build. Only a repo that publishes no index at all, and that `--may-
 (default: every key given, or the session focus when none is), gets the structural (Layer 1) pass, which first installs
 example-retrieval-repo's `write` profile. That is bulk transfer: `cloud_setup.py` only ever
 starts this script detached.
+
+`--within` is the one command an environment's setup script runs under its
+`with-network-secrets` prefix, where a saved GitHub key exists. Nothing it starts outlives it.
 
 Cloud-only: refuses to run off a cloud host, so a local install is never touched.
 """
@@ -112,13 +118,26 @@ PROBE_TIMEOUT_S = 30.0
 _TIMEOUT_RC = 124
 
 
+#: Set by `--within`: the `time.monotonic()` by which every step must have ended.
+_deadline: float | None = None
+
+
+def _time_left() -> float:
+    return RUN_TIMEOUT_S if _deadline is None else max(0.0, min(RUN_TIMEOUT_S, _deadline - time.monotonic()))
+
+
 def _run(argv: list[str], log) -> int:
+    limit = _time_left()
+    if not limit:
+        log.write(b"not run: the pre-launch time limit was spent\n")
+        log.flush()
+        return _TIMEOUT_RC
     log.write(f"\n$ {' '.join(argv)}\n".encode())
     log.flush()
     try:
-        return subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=RUN_TIMEOUT_S).returncode  # popup-intentional-last-resort: cloud-only script
+        return subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=limit).returncode  # popup-intentional-last-resort: cloud-only script
     except subprocess.TimeoutExpired:
-        log.write(f"timed out after {RUN_TIMEOUT_S:.0f}s\n".encode())
+        log.write(f"timed out after {limit:.0f}s\n".encode())
         log.flush()
         return _TIMEOUT_RC
 
@@ -149,7 +168,7 @@ def pull_index(cli: str, root: str, log, *, replace: bool = False, sleep=time.sl
         return {"state": cloud_setup.INDEX_NOT_PUBLISHED, "reason": "the checkout has no GitHub origin"}
     argv = cloud_setup.pull_index_argv(cli, root, owner_repo, replace=replace)
     outcome: dict = {}
-    for attempt in range(BUNDLE_PULL_ATTEMPTS):
+    for attempt in range(BUNDLE_PULL_ATTEMPTS if _deadline is None else 1):
         if attempt:
             sleep(BUNDLE_PULL_RETRY_S)
         rc, output = _run_captured(argv, log)
@@ -274,7 +293,14 @@ def main(argv: list[str]) -> int:
     if not ok:
         print(f"[rag_work_target_index] refusing: {reason}")
         return 2
+    global _deadline
     may_build = None
+    if argv[:1] == ["--within"]:
+        _deadline = time.monotonic() + float(argv[1])
+        if not (keys := unfinished_keys()):
+            print("[rag_work_target_index] nothing to do: setup left no index unlanded")
+            return 0
+        argv, may_build = [",".join(keys)], []
     if "--may-build" in argv:
         at = argv.index("--may-build")
         may_build = parse_targets(argv[at + 1] if at + 1 < len(argv) else "")
