@@ -317,7 +317,11 @@ def run(keys, rag_root: str, known: dict[str, str] | None = None,
             keys = keys() if callable(keys) else keys
             may_build = keys if may_build is None else may_build
             boot_failed = set(unfinished_keys())
-            status = {**initial_status(resolve_roots(keys, known), rag_root), "pid": os.getpid(), "phase": "index"}
+            recorded = {
+                key: entry["root"] for key, entry in ((read_status() or {}).get("targets") or {}).items()
+                if entry.get("root") and Path(entry["root"]).is_dir()
+            }
+            status = {**initial_status(resolve_roots(keys, {**recorded, **(known or {})}), rag_root), "pid": os.getpid(), "phase": "index"}
             queued = [key for key in keys if status["targets"][key]["state"] == "queued"]
             for key in queued:
                 status["targets"][key].update(state="indexing", pid=os.getpid())

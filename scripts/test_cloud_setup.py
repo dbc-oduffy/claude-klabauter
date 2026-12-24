@@ -67,6 +67,15 @@ def _isolate_host_paths(cloud_mod, tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_box_mounts(cloud_mod, tmp_path, monkeypatch):
+    """Keep every arm off the checkouts mounted on the box that runs it, and so off its readiness file."""
+    empty = tmp_path / "no-mounts"
+    monkeypatch.setattr(cloud_mod, "SESSION_SOURCE_ROOTS", (empty,))
+    monkeypatch.setattr(cloud_mod, "retrieval_search_roots", lambda: [empty])
+    monkeypatch.delenv(cloud_mod.RETRIEVAL_ROOT_ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _restore_process_env():
     """Undo `cloud_setup.set_engine_env`'s writes to the REAL process environment.
 
@@ -832,6 +841,17 @@ def test_a_pull_that_hung_is_not_waited_on_again(worker_mod, monkeypatch, tmp_pa
     with open(tmp_path / "worker.log", "ab") as log:
         assert worker_mod.pull_index("cli", str(tmp_path / "a"), log, sleep=lambda s: None)["state"] == "failed"
     assert len(runs) == 1
+
+
+def test_a_retry_keeps_the_root_setup_recorded_for_a_checkout_outside_the_mounts(worker_mod, monkeypatch, tmp_path):
+    clone = tmp_path / "root" / "clone"
+    clone.mkdir(parents=True)
+    worker_mod.write_status({"targets": {"repos.clone": {"root": str(clone), "state": "failed"}}})
+    monkeypatch.setattr(worker_mod, "_run", lambda argv, log: 0)
+    monkeypatch.setattr(worker_mod.cloud_setup, "mounted_sibling_checkouts", lambda: {})
+    monkeypatch.setattr(worker_mod, "pull_index", lambda cli, root, log, replace=False: {"state": "ready"})
+    status = worker_mod.run(worker_mod.unfinished_keys, str(tmp_path))
+    assert (status["targets"]["repos.clone"]["root"], status["verdict"]) == (str(clone), "ready")
 
 
 def test_only_a_repo_boot_left_without_an_index_is_replaced(worker_mod, monkeypatch, tmp_path):
